@@ -28,10 +28,8 @@ public class RemoteExecutionService {
     private static final String FILE_SIZE_MARKER = "__RTR_FILE_SIZE__=";
     private static final String FILE_LAST_WRITE_MARKER = "__RTR_FILE_LAST_WRITE__=";
     private static final String TOOL_OUTPUT_MARKER = "__RTR_TOOL_OUTPUT_B64__=";
-    private static final DateTimeFormatter LOG_TIMESTAMP =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
-    private static final DateTimeFormatter LOG_FILE_TIMESTAMP =
-            DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS");
+    private static final DateTimeFormatter LOG_TIMESTAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+    private static final DateTimeFormatter LOG_FILE_TIMESTAMP = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS");
 
     private static final String POWERSHELL_SCRIPT = """
             $ErrorActionPreference = 'Stop'
@@ -57,19 +55,44 @@ public class RemoteExecutionService {
                 if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
                     $priorFile = Get-Item -LiteralPath $outputPath
                 }
-                $toolArguments = @(
-                    '/e',
-                    '/r',
-                    '/oy',
-                    ('/dsn:' + $Dsn),
-                    ('/UID:' + $DatabaseUsername),
-                    ('/PWD:' + $DatabasePassword),
-                    ('/DATA:routegroupid = ' + $RouteGroupId),
-                    $outputPath
+                $taskId = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+                $taskName = 'TRUpload_RTR_' + $taskId
+                $batPath = Join-Path $env:TEMP ('trupload_rtr_' + $taskId + '.bat')
+                $exitCodePath = Join-Path $env:TEMP ('trupload_rtr_' + $taskId + '.exit')
+                $executableDirectory = Split-Path -Parent $ExecutablePath
+                $batLines = @(
+                    '@echo off',
+                    ('cd /d "' + $executableDirectory + '"'),
+                    ('"' + $ExecutablePath + '" /e /r /oy /dsn:' + $Dsn + ' /UID:' + $DatabaseUsername + ' /PWD:' + $DatabasePassword + ' "/DATA:routegroupid = ' + $RouteGroupId + '" "' + $outputPath + '"'),
+                    'set "RTR_EC=%ERRORLEVEL%"',
+                    ('>"' + $exitCodePath + '" echo %RTR_EC%'),
+                    'exit /b %RTR_EC%'
                 )
-                $toolOutput = @(& $ExecutablePath @toolArguments 2>&1)
-                $exitCode = $LASTEXITCODE
-                $toolOutputText = ($toolOutput | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+                [System.IO.File]::WriteAllLines($batPath, $batLines, [System.Text.Encoding]::ASCII)
+                $exitCode = ''
+                $toolOutputText = ''
+                try {
+                    $createOutput = @(& schtasks /Create /TN $taskName /TR ('"' + $batPath + '"') /SC ONCE /ST 23:59 /IT /F 2>&1)
+                    if ($LASTEXITCODE -ne 0) {
+                        throw ('Failed to create scheduled task for ie.exe: ' + (($createOutput | ForEach-Object { $_.ToString() }) -join ' '))
+                    }
+                    $runOutput = @(& schtasks /Run /TN $taskName 2>&1)
+                    if ($LASTEXITCODE -ne 0) {
+                        throw ('Failed to start scheduled task for ie.exe: ' + (($runOutput | ForEach-Object { $_.ToString() }) -join ' '))
+                    }
+                    $deadline = (Get-Date).AddSeconds(240)
+                    while (-not (Test-Path -LiteralPath $exitCodePath -PathType Leaf)) {
+                        if ((Get-Date) -gt $deadline) {
+                            throw 'Timed out waiting for ie.exe scheduled task to finish (verify an interactive user session is open on the RTR server).'
+                        }
+                        Start-Sleep -Milliseconds 500
+                    }
+                    $exitCode = (Get-Content -LiteralPath $exitCodePath -ErrorAction Stop | Select-Object -First 1).Trim()
+                } finally {
+                    & schtasks /Delete /TN $taskName /F 2>&1 | Out-Null
+                    Remove-Item -LiteralPath $batPath -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $exitCodePath -Force -ErrorAction SilentlyContinue
+                }
                 $toolOutputEncoded = [Convert]::ToBase64String(
                     [Text.Encoding]::UTF8.GetBytes($toolOutputText))
                 $fileCreated = Test-Path -LiteralPath $outputPath -PathType Leaf
