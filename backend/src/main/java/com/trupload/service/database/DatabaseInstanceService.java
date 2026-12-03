@@ -371,7 +371,7 @@ public class DatabaseInstanceService {
                      sourceFacility.Division AS Division
                  FROM [%s].[dbo].[Orders] AS orders WITH (NOLOCK)
 
-                 LEFT JOIN [TRUpload].[dbo].[Warehouse] AS sourceFacility WITH (NOLOCK)
+                 LEFT JOIN [TRUpload].[dbo].[Warehouses] AS sourceFacility WITH (NOLOCK)
                      ON TRY_CONVERT(INT, sourceFacility.fAC_id)
                 = TRY_CONVERT(INT, orders.SourceID)
                 AND NULLIF(LTRIM(RTRIM(sourceFacility.KeyCode)), '') IS NOT NULL
