@@ -175,6 +175,75 @@ public class RemoteExecutionService {
                 exit 1
             }
             """;
+// copy of rtr for mainframe.
+private static final String RTR_COPY_POWERSHELL_SCRIPT = """
+        $ErrorActionPreference = 'Stop'
+
+        $remoteScript = {
+            param(
+                [string] $SourceFilePath,
+                [string] $DestinationFilePath
+            )
+
+            $ErrorActionPreference = 'Stop'
+
+            if (-not (Test-Path -LiteralPath $SourceFilePath -PathType Leaf)) {
+                throw ('Original RTR file was not found: ' + $SourceFilePath)
+            }
+
+            $destinationDirectory = Split-Path -Parent $DestinationFilePath
+
+            if (-not (Test-Path -LiteralPath $destinationDirectory -PathType Container)) {
+                New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
+            }
+
+            Copy-Item -LiteralPath $SourceFilePath `
+                -Destination $DestinationFilePath -Force
+
+            if (-not (Test-Path -LiteralPath $DestinationFilePath -PathType Leaf)) {
+                throw 'Additional RTR file was not created.'
+            }
+
+            $file = Get-Item -LiteralPath $DestinationFilePath
+
+            Write-Output ('__RTR_COPY_SOURCE__=' + $SourceFilePath)
+            Write-Output ('__RTR_COPY_DESTINATION__=' + $DestinationFilePath)
+            Write-Output ('__RTR_COPY_SIZE__=' + $file.Length)
+        }
+
+        $timeoutMilliseconds = [int]$env:RTR_CONNECTION_TIMEOUT_SECONDS * 1000
+
+        $sessionOption = New-PSSessionOption `
+            -OpenTimeout $timeoutMilliseconds `
+            -OperationTimeout $timeoutMilliseconds
+
+        $invokeParameters = @{
+            ComputerName = $env:RTR_REMOTE_SERVER
+            ScriptBlock = $remoteScript
+            ArgumentList = @(
+                $env:RTR_COPY_SOURCE_PATH,
+                $env:RTR_COPY_DESTINATION_PATH
+            )
+            SessionOption = $sessionOption
+            ErrorAction = 'Stop'
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($env:RTR_REMOTE_USERNAME)) {
+            $securePassword = ConvertTo-SecureString `
+                $env:RTR_REMOTE_PASSWORD -AsPlainText -Force
+
+            $invokeParameters.Credential = [System.Management.Automation.PSCredential]::new(
+                $env:RTR_REMOTE_USERNAME,
+                $securePassword)
+        }
+
+        try {
+            Invoke-Command @invokeParameters
+        } catch {
+            [Console]::Error.WriteLine($_.ToString())
+            exit 1
+        }
+        """;
 
     // ============================================================
     // NEW RTE POWERSHELL SCRIPT
@@ -630,6 +699,124 @@ public class RemoteExecutionService {
     // ============================================================
     // NEW RTE GENERATION METHOD
     // ============================================================
+    
+
+    //  generate RTR mainframe file 
+   public String GenerateMainframeRtrFile(
+        RtrProperties properties,
+        String sourceFilePath,
+        String destinationFilePath) {
+
+    Process process = null;
+
+    try {
+        ProcessBuilder processBuilder = new ProcessBuilder(
+                properties.getPowerShellExecutable(),
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-EncodedCommand",
+                encodePowerShell(RTR_COPY_POWERSHELL_SCRIPT)
+        );
+
+        processBuilder.redirectErrorStream(true);
+
+        // Pass the required values to the PowerShell script.
+        var environment = processBuilder.environment();
+
+        environment.put("RTR_REMOTE_SERVER",
+                properties.getRemoteServer());
+
+        environment.put("RTR_CONNECTION_TIMEOUT_SECONDS",
+                String.valueOf(properties.getConnectionTimeoutSeconds()));
+
+        environment.put("RTR_REMOTE_USERNAME",
+                properties.getRemoteUsername() == null
+                        ? ""
+                        : properties.getRemoteUsername());
+
+        environment.put("RTR_REMOTE_PASSWORD",
+                properties.getRemotePassword() == null
+                        ? ""
+                        : properties.getRemotePassword());
+
+        environment.put("RTR_COPY_SOURCE_PATH", sourceFilePath);
+        environment.put("RTR_COPY_DESTINATION_PATH", destinationFilePath);
+
+        process = processBuilder.start();
+
+        boolean completed = process.waitFor(
+                properties.getExecutionTimeoutSeconds(),
+                TimeUnit.SECONDS);
+
+        if (!completed) {
+            process.destroyForcibly();
+            throw new RuntimeException(
+                    "Additional RTR copy timed out.");
+        }
+
+        String commandOutput = new String(
+                process.getInputStream().readAllBytes(),
+                StandardCharsets.UTF_8);
+
+        int processExitCode = process.exitValue();
+
+        String copiedSource = markerValue(
+                commandOutput, "__RTR_COPY_SOURCE__");
+
+        String copiedDestination = markerValue(
+                commandOutput, "__RTR_COPY_DESTINATION__");
+
+        String copiedFileSize = markerValue(
+                commandOutput, "__RTR_COPY_SIZE__");
+
+        if (processExitCode != 0) {
+            throw new RuntimeException(
+                    "Mainframe RTR failed. "
+                            + usefulOutput(commandOutput, "", properties));
+        }
+
+        if (!sourceFilePath.equalsIgnoreCase(copiedSource)
+                || !destinationFilePath.equalsIgnoreCase(copiedDestination)) {
+            throw new RuntimeException(
+                    "Mainframe RTR copy returned unexpected file paths. "
+                            + usefulOutput(commandOutput, "", properties));
+        }
+
+        if (copiedFileSize == null
+                || copiedFileSize.isBlank()
+                || Long.parseLong(copiedFileSize) <= 0) {
+            throw new RuntimeException(
+                    "Mainframe RTR file was created with an invalid file size. "
+                            + usefulOutput(commandOutput, "", properties));
+        }
+
+        return destinationFilePath;
+
+    } catch (InterruptedException e) {
+        if (process != null) {
+            process.destroyForcibly();
+        }
+
+        Thread.currentThread().interrupt();
+
+        throw new RuntimeException(
+                "Mainframe RTR copy was interrupted.", e);
+
+    } catch (Exception e) {
+        if (process != null && process.isAlive()) {
+            process.destroyForcibly();
+        }
+
+        if (e instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+
+        throw new RuntimeException(
+                "Unable to Create the Mainframe file.", e);
+    }
+}
+
 
     public String generateRteFile(
             RteProperties properties,

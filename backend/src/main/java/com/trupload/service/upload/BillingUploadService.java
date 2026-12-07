@@ -318,6 +318,52 @@ public class BillingUploadService {
                                         continue;
                                 }
 
+                                String mainframeRtrFilePath;
+                                try {
+                                        // Retrieve the existing billing-group details.
+                                        var databaseDetails = databaseInstanceService.findRoutes(databaseName);
+
+                                        var selectedGroup = databaseDetails.routeGroups().stream()
+                                                        .filter(group -> routeGroupId
+                                                                        .equalsIgnoreCase(group.routeGroupId()))
+                                                        .findFirst()
+                                                        .orElseThrow(() -> new IllegalStateException(
+                                                                        "Could not find billing group details for Mainframe RTR generation."));
+
+                                        // Get distinct Warehouse KeyCodes from orderFacilities.
+                                        List<String> sourceFacilityCodes = selectedGroup.orderFacilities().stream()
+                                                        .map(facility -> facility.sourceFacilityCode())
+                                                        .filter(code -> code != null && !code.isBlank())
+                                                        .map(String::trim)
+                                                        .distinct()
+                                                        .toList();
+
+                                        // One Mainframe filename requires exactly one Warehouse KeyCode.
+                                        if (sourceFacilityCodes.size() != 1) {
+                                                throw new IllegalStateException(
+                                                                "Expected exactly one source facility KeyCode for Mainframe RTR generation, "
+                                                                                + "but found "
+                                                                                + sourceFacilityCodes.size() + ".");
+                                        }
+
+                                        String sourceFacilityCode = sourceFacilityCodes.get(0);
+
+                                        // Copy the regular RTR using the Mainframe filename.
+                                        mainframeRtrFilePath = rtrGenerationService.generateMainframeRtrFile(
+                                                        routeGroupId,
+                                                        sourceFacilityCode);
+
+                                } catch (RuntimeException mainframeFailure) {
+
+                                        failedCount += recordGenerationFailure(
+                                                        databaseName, routeGroupId, uploadedBy, groupResultId,
+                                                        shuttle, routes.size(), checks, results,
+                                                        "Mainframe RTR generation failed: "
+                                                                        + safeFailureMessage(mainframeFailure));
+
+                                        activeGroupResultId = 0;
+                                        continue;
+                                }
                                 String rteFilePath = null;
                                 if (rteGenerationService != null) {
                                         try {
@@ -358,8 +404,10 @@ public class BillingUploadService {
                                                                 : "RTR_GENERATED";
                                 String summaryMessage = rteFilePath == null
                                                 ? "RTR generated at " + outputFilePath
+                                                                + "; Mainframe RTR generated at " + mainframeRtrFilePath
                                                                 + "; billing routes were not uploaded."
                                                 : "RTR generated at " + outputFilePath
+                                                                + "; Mainframe RTR generated at " + mainframeRtrFilePath
                                                                 + "; RTE generated at " + rteFilePath
                                                                 + "; billing routes were not uploaded.";
                                 sqlServerJdbcTemplate.update("""
@@ -374,6 +422,8 @@ public class BillingUploadService {
                                                 """,
                                                 groupStatus, routes.size(), summaryMessage, groupResultId);
                                 generatedFiles.add(outputFilePath);
+                                generatedFiles.add(mainframeRtrFilePath);
+
                                 if (rteFilePath != null) {
                                         generatedFiles.add(rteFilePath);
                                 }
