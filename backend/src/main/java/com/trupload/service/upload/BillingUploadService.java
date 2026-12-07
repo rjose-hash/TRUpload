@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -25,6 +26,7 @@ import com.trupload.api.upload.UploadSelection;
 import com.trupload.api.upload.SuccessfulUploadRecord;
 import com.trupload.service.database.DatabaseInstanceService;
 import com.trupload.service.RTR.RtRGenerationService;
+import com.trupload.service.RTR.RteGenerationService;
 import jakarta.annotation.PostConstruct;
 
 @Service
@@ -34,15 +36,26 @@ public class BillingUploadService {
         private final JdbcTemplate sqlServerJdbcTemplate;
         private final DatabaseInstanceService databaseInstanceService;
         private final RtRGenerationService rtrGenerationService;
+        private final RteGenerationService rteGenerationService;
         private final BillingRouteValidator routeValidator = new BillingRouteValidator();
 
         public BillingUploadService(
                         @Qualifier("sqlServerJdbcTemplate") JdbcTemplate sqlServerJdbcTemplate,
                         DatabaseInstanceService databaseInstanceService,
                         RtRGenerationService rtrGenerationService) {
+                this(sqlServerJdbcTemplate, databaseInstanceService, rtrGenerationService, null);
+        }
+
+        @Autowired
+        public BillingUploadService(
+                        @Qualifier("sqlServerJdbcTemplate") JdbcTemplate sqlServerJdbcTemplate,
+                        DatabaseInstanceService databaseInstanceService,
+                        RtRGenerationService rtrGenerationService,
+                        RteGenerationService rteGenerationService) {
                 this.sqlServerJdbcTemplate = sqlServerJdbcTemplate;
                 this.databaseInstanceService = databaseInstanceService;
                 this.rtrGenerationService = rtrGenerationService;
+                this.rteGenerationService = rteGenerationService;
         }
 
         @PostConstruct
@@ -296,44 +309,29 @@ public class BillingUploadService {
                                         outputFilePath = rtrGenerationService.generate(
                                                         databaseName, routeGroupId, uploadedBy);
                                 } catch (RuntimeException generationFailure) {
-                                        String reason = "RTR generation failed: "
-                                                        + safeFailureMessage(generationFailure);
-                                        int groupFailedCount = 0;
-                                        for (RouteCheck check : checks) {
-                                                RouteRecord route = check.route();
-                                                boolean weekdayValid = !check.reasons().stream()
-                                                                .anyMatch(validationReason ->
-                                                                                validationReason.contains("weekday")
-                                                                                                || validationReason
-                                                                                                                .contains("weekday digit"));
-                                                boolean pastDate = route.dispatchDate() != null
-                                                                && route.dispatchDate().isBefore(LocalDate.now());
-                                                saveFailure(
-                                                                databaseName, routeGroupId,
-                                                                route.routeId(), route.dispatchDate(),
-                                                                reason, uploadedBy, groupResultId,
-                                                                weekdayValid, check.duplicate(), pastDate,
-                                                                check.dateGapWarning(), shuttle);
-                                                results.add(new UploadRecordResult(
-                                                                databaseName, routeGroupId,
-                                                                route.routeId(), route.dispatchDate(),
-                                                                "FAILED", List.of(reason), shuttle));
-                                                groupFailedCount++;
-                                        }
-                                        failedCount += groupFailedCount;
-                                        sqlServerJdbcTemplate.update("""
-                                                        UPDATE [TRUpload].[dbo].[UploadGroupResult]
-                                                        SET Status = 'FAILED',
-                                                            CompletedAt = SYSUTCDATETIME(),
-                                                            RouteCount = ?,
-                                                            UploadedRouteCount = 0,
-                                                            FailedRouteCount = ?,
-                                                            SummaryMessage = ?
-                                                        WHERE UploadGroupResultId = ?
-                                                        """,
-                                                        routes.size(), groupFailedCount, reason, groupResultId);
+                                        failedCount += recordGenerationFailure(
+                                                        databaseName, routeGroupId, uploadedBy, groupResultId,
+                                                        shuttle, routes.size(), checks, results,
+                                                        "RTR generation failed: "
+                                                                        + safeFailureMessage(generationFailure));
                                         activeGroupResultId = 0;
                                         continue;
+                                }
+
+                                String rteFilePath = null;
+                                if (rteGenerationService != null) {
+                                        try {
+                                                rteFilePath = rteGenerationService.generateRte(
+                                                                routeGroupId, uploadedBy);
+                                        } catch (RuntimeException rteFailure) {
+                                                failedCount += recordGenerationFailure(
+                                                                databaseName, routeGroupId, uploadedBy, groupResultId,
+                                                                shuttle, routes.size(), checks, results,
+                                                                "RTE generation failed: "
+                                                                                + safeFailureMessage(rteFailure));
+                                                activeGroupResultId = 0;
+                                                continue;
+                                        }
                                 }
 
                                 for (RouteCheck check : checks) {
@@ -358,6 +356,12 @@ public class BillingUploadService {
                                                 || checks.stream().anyMatch(RouteCheck::dateGapWarning)
                                                                 ? "RTR_GENERATED_WITH_WARNINGS"
                                                                 : "RTR_GENERATED";
+                                String summaryMessage = rteFilePath == null
+                                                ? "RTR generated at " + outputFilePath
+                                                                + "; billing routes were not uploaded."
+                                                : "RTR generated at " + outputFilePath
+                                                                + "; RTE generated at " + rteFilePath
+                                                                + "; billing routes were not uploaded.";
                                 sqlServerJdbcTemplate.update("""
                                                 UPDATE [TRUpload].[dbo].[UploadGroupResult]
                                                 SET Status = ?,
@@ -368,11 +372,11 @@ public class BillingUploadService {
                                                     SummaryMessage = ?
                                                 WHERE UploadGroupResultId = ?
                                                 """,
-                                                groupStatus, routes.size(),
-                                                "RTR generated at " + outputFilePath
-                                                                + "; billing routes were not uploaded.",
-                                                groupResultId);
+                                                groupStatus, routes.size(), summaryMessage, groupResultId);
                                 generatedFiles.add(outputFilePath);
+                                if (rteFilePath != null) {
+                                        generatedFiles.add(rteFilePath);
+                                }
                                 generatedCount += routes.size();
 
                                 activeGroupResultId = 0;
@@ -697,6 +701,50 @@ public class BillingUploadService {
                 return routeGroupId.toLowerCase(Locale.ROOT).endsWith("wave")
                                 ? routeGroupId
                                 : routeGroupId + "wave";
+        }
+
+        private int recordGenerationFailure(
+                        String databaseName,
+                        String routeGroupId,
+                        String uploadedBy,
+                        long groupResultId,
+                        boolean shuttle,
+                        int routeCount,
+                        List<RouteCheck> checks,
+                        List<UploadRecordResult> results,
+                        String reason) {
+                int groupFailedCount = 0;
+                for (RouteCheck check : checks) {
+                        RouteRecord route = check.route();
+                        boolean weekdayValid = !check.reasons().stream()
+                                        .anyMatch(validationReason -> validationReason.contains("weekday")
+                                                        || validationReason.contains("weekday digit"));
+                        boolean pastDate = route.dispatchDate() != null
+                                        && route.dispatchDate().isBefore(LocalDate.now());
+                        saveFailure(
+                                        databaseName, routeGroupId,
+                                        route.routeId(), route.dispatchDate(),
+                                        reason, uploadedBy, groupResultId,
+                                        weekdayValid, check.duplicate(), pastDate,
+                                        check.dateGapWarning(), shuttle);
+                        results.add(new UploadRecordResult(
+                                        databaseName, routeGroupId,
+                                        route.routeId(), route.dispatchDate(),
+                                        "FAILED", List.of(reason), shuttle));
+                        groupFailedCount++;
+                }
+                sqlServerJdbcTemplate.update("""
+                                UPDATE [TRUpload].[dbo].[UploadGroupResult]
+                                SET Status = 'FAILED',
+                                    CompletedAt = SYSUTCDATETIME(),
+                                    RouteCount = ?,
+                                    UploadedRouteCount = 0,
+                                    FailedRouteCount = ?,
+                                    SummaryMessage = ?
+                                WHERE UploadGroupResultId = ?
+                                """,
+                                routeCount, groupFailedCount, reason, groupResultId);
+                return groupFailedCount;
         }
 
         private String safeFailureMessage(RuntimeException failure) {

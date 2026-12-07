@@ -27,12 +27,9 @@ public class RemoteExecutionService {
     // COMMON LOGGING CONSTANTS
     // ============================================================
 
-    private static final DateTimeFormatter LOG_TIMESTAMP =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+    private static final DateTimeFormatter LOG_TIMESTAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
 
-    private static final DateTimeFormatter LOG_FILE_TIMESTAMP =
-            DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS");
-
+    private static final DateTimeFormatter LOG_FILE_TIMESTAMP = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS");
 
     // ============================================================
     // RTR MARKERS
@@ -46,7 +43,6 @@ public class RemoteExecutionService {
     private static final String FILE_LAST_WRITE_MARKER = "__RTR_FILE_LAST_WRITE__=";
     private static final String TOOL_OUTPUT_MARKER = "__RTR_TOOL_OUTPUT_B64__=";
 
-
     // ============================================================
     // RTE MARKERS
     // ============================================================
@@ -59,7 +55,6 @@ public class RemoteExecutionService {
     private static final String RTE_FILE_SIZE_MARKER = "__RTE_FILE_SIZE__=";
     private static final String RTE_FILE_LAST_WRITE_MARKER = "__RTE_FILE_LAST_WRITE__=";
     private static final String RTE_TOOL_OUTPUT_MARKER = "__RTE_TOOL_OUTPUT_B64__=";
-
 
     // ============================================================
     // EXISTING RTR POWERSHELL SCRIPT
@@ -181,7 +176,6 @@ public class RemoteExecutionService {
             }
             """;
 
-
     // ============================================================
     // NEW RTE POWERSHELL SCRIPT
     // ============================================================
@@ -281,7 +275,7 @@ public class RemoteExecutionService {
                     ).Trim()
 
                     if (Test-Path -LiteralPath $toolOutputPath -PathType Leaf) {
-                        $toolOutputText = Get-Content -LiteralPath $toolOutputPath -Raw -ErrorAction SilentlyContinue
+                        $toolOutputText = [System.IO.File]::ReadAllText($toolOutputPath)
                     }
 
                 } finally {
@@ -369,7 +363,6 @@ public class RemoteExecutionService {
                 exit 1
             }
             """;
-
 
     // ============================================================
     // EXISTING RTR GENERATION METHOD
@@ -633,7 +626,6 @@ public class RemoteExecutionService {
             }
         }
     }
-
 
     // ============================================================
     // NEW RTE GENERATION METHOD
@@ -899,7 +891,6 @@ public class RemoteExecutionService {
         }
     }
 
-
     // ============================================================
     // EXISTING RTR ATTEMPT LOG
     // ============================================================
@@ -991,7 +982,6 @@ public class RemoteExecutionService {
                 StandardOpenOption.CREATE_NEW,
                 StandardOpenOption.WRITE);
     }
-
 
     // ============================================================
     // NEW RTE ATTEMPT LOG
@@ -1085,7 +1075,6 @@ public class RemoteExecutionService {
                 StandardOpenOption.WRITE);
     }
 
-
     // ============================================================
     // EXISTING RTR HELPER METHODS
     // ============================================================
@@ -1125,7 +1114,6 @@ public class RemoteExecutionService {
         }
     }
 
-
     // ============================================================
     // NEW RTE HELPER METHODS
     // ============================================================
@@ -1159,7 +1147,6 @@ public class RemoteExecutionService {
                     exception);
         }
     }
-
 
     // ============================================================
     // COMMON HELPER METHODS
