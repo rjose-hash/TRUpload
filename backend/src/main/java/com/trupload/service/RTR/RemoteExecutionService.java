@@ -175,20 +175,27 @@ public class RemoteExecutionService {
                 exit 1
             }
             """;
-// copy of rtr for mainframe.
+// copy/combine of rtr for mainframe.
 private static final String RTR_COPY_POWERSHELL_SCRIPT = """
         $ErrorActionPreference = 'Stop'
 
         $remoteScript = {
             param(
-                [string] $SourceFilePath,
+                [string] $SourceFilePaths,
                 [string] $DestinationFilePath
             )
 
             $ErrorActionPreference = 'Stop'
 
-            if (-not (Test-Path -LiteralPath $SourceFilePath -PathType Leaf)) {
-                throw ('Original RTR file was not found: ' + $SourceFilePath)
+            $sourceList = @($SourceFilePaths -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+            if ($sourceList.Count -eq 0) {
+                throw 'No source RTR files were provided for Mainframe RTR generation.'
+            }
+
+            foreach ($sourceFilePath in $sourceList) {
+                if (-not (Test-Path -LiteralPath $sourceFilePath -PathType Leaf)) {
+                    throw ('Original RTR file was not found: ' + $sourceFilePath)
+                }
             }
 
             $destinationDirectory = Split-Path -Parent $DestinationFilePath
@@ -197,8 +204,22 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                 New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
             }
 
-            Copy-Item -LiteralPath $SourceFilePath `
-                -Destination $DestinationFilePath -Force
+            $outStream = [System.IO.File]::Open(
+                $DestinationFilePath,
+                [System.IO.FileMode]::Create,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None
+            )
+            try {
+                foreach ($sourceFilePath in $sourceList) {
+                    $bytes = [System.IO.File]::ReadAllBytes($sourceFilePath)
+                    if ($bytes.Length -gt 0) {
+                        $outStream.Write($bytes, 0, $bytes.Length)
+                    }
+                }
+            } finally {
+                $outStream.Dispose()
+            }
 
             if (-not (Test-Path -LiteralPath $DestinationFilePath -PathType Leaf)) {
                 throw 'Additional RTR file was not created.'
@@ -206,7 +227,7 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
 
             $file = Get-Item -LiteralPath $DestinationFilePath
 
-            Write-Output ('__RTR_COPY_SOURCE__=' + $SourceFilePath)
+            Write-Output ('__RTR_COPY_SOURCE__=' + $SourceFilePaths)
             Write-Output ('__RTR_COPY_DESTINATION__=' + $DestinationFilePath)
             Write-Output ('__RTR_COPY_SIZE__=' + $file.Length)
         }
@@ -701,11 +722,28 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
     // ============================================================
     
 
-    //  generate RTR mainframe file 
+    //  generate RTR mainframe file (combines one or more source RTR files)
    public String GenerateMainframeRtrFile(
         RtrProperties properties,
         String sourceFilePath,
         String destinationFilePath) {
+    return GenerateMainframeRtrFile(
+            properties,
+            java.util.List.of(sourceFilePath),
+            destinationFilePath);
+   }
+
+   public String GenerateMainframeRtrFile(
+        RtrProperties properties,
+        java.util.List<String> sourceFilePaths,
+        String destinationFilePath) {
+
+    if (sourceFilePaths == null || sourceFilePaths.isEmpty()) {
+        throw new IllegalArgumentException(
+                "At least one source RTR file path is required for Mainframe RTR generation.");
+    }
+
+    String joinedSourcePaths = String.join(";", sourceFilePaths);
 
     Process process = null;
 
@@ -740,7 +778,7 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                         ? ""
                         : properties.getRemotePassword());
 
-        environment.put("RTR_COPY_SOURCE_PATH", sourceFilePath);
+        environment.put("RTR_COPY_SOURCE_PATH", joinedSourcePaths);
         environment.put("RTR_COPY_DESTINATION_PATH", destinationFilePath);
 
         process = processBuilder.start();
@@ -762,13 +800,13 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
         int processExitCode = process.exitValue();
 
         String copiedSource = markerValue(
-                commandOutput, "__RTR_COPY_SOURCE__");
+                commandOutput, "__RTR_COPY_SOURCE__=");
 
         String copiedDestination = markerValue(
-                commandOutput, "__RTR_COPY_DESTINATION__");
+                commandOutput, "__RTR_COPY_DESTINATION__=");
 
         String copiedFileSize = markerValue(
-                commandOutput, "__RTR_COPY_SIZE__");
+                commandOutput, "__RTR_COPY_SIZE__=");
 
         if (processExitCode != 0) {
             throw new RuntimeException(
@@ -776,7 +814,7 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                             + usefulOutput(commandOutput, "", properties));
         }
 
-        if (!sourceFilePath.equalsIgnoreCase(copiedSource)
+        if (!joinedSourcePaths.equalsIgnoreCase(copiedSource)
                 || !destinationFilePath.equalsIgnoreCase(copiedDestination)) {
             throw new RuntimeException(
                     "Mainframe RTR copy returned unexpected file paths. "

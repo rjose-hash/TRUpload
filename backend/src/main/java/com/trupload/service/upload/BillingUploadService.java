@@ -131,6 +131,7 @@ public class BillingUploadService {
                 List<UploadRecordResult> results = new ArrayList<>();
                 LinkedHashSet<String> shuttleWarnings = new LinkedHashSet<>();
                 List<String> generatedFiles = new ArrayList<>();
+                java.util.Map<String, List<String>> mainframeGroupsByFacility = new java.util.LinkedHashMap<>();
 
                 int generatedCount = 0;
                 int failedCount = 0;
@@ -318,7 +319,7 @@ public class BillingUploadService {
                                         continue;
                                 }
 
-                                String mainframeRtrFilePath;
+                                String sourceFacilityCode;
                                 try {
                                         // Retrieve the existing billing-group details.
                                         var databaseDetails = databaseInstanceService.findRoutes(databaseName);
@@ -346,12 +347,7 @@ public class BillingUploadService {
                                                                                 + sourceFacilityCodes.size() + ".");
                                         }
 
-                                        String sourceFacilityCode = sourceFacilityCodes.get(0);
-
-                                        // Copy the regular RTR using the Mainframe filename.
-                                        mainframeRtrFilePath = rtrGenerationService.generateMainframeRtrFile(
-                                                        routeGroupId,
-                                                        sourceFacilityCode);
+                                        sourceFacilityCode = sourceFacilityCodes.get(0);
 
                                 } catch (RuntimeException mainframeFailure) {
 
@@ -404,11 +400,13 @@ public class BillingUploadService {
                                                                 : "RTR_GENERATED";
                                 String summaryMessage = rteFilePath == null
                                                 ? "RTR generated at " + outputFilePath
-                                                                + "; Mainframe RTR generated at " + mainframeRtrFilePath
+                                                                + "; queued for Mainframe RTR facility "
+                                                                + sourceFacilityCode
                                                                 + "; billing routes were not uploaded."
                                                 : "RTR generated at " + outputFilePath
-                                                                + "; Mainframe RTR generated at " + mainframeRtrFilePath
                                                                 + "; RTE generated at " + rteFilePath
+                                                                + "; queued for Mainframe RTR facility "
+                                                                + sourceFacilityCode
                                                                 + "; billing routes were not uploaded.";
                                 sqlServerJdbcTemplate.update("""
                                                 UPDATE [TRUpload].[dbo].[UploadGroupResult]
@@ -422,7 +420,9 @@ public class BillingUploadService {
                                                 """,
                                                 groupStatus, routes.size(), summaryMessage, groupResultId);
                                 generatedFiles.add(outputFilePath);
-                                generatedFiles.add(mainframeRtrFilePath);
+                                mainframeGroupsByFacility
+                                                .computeIfAbsent(sourceFacilityCode, ignored -> new ArrayList<>())
+                                                .add(routeGroupId);
 
                                 if (rteFilePath != null) {
                                         generatedFiles.add(rteFilePath);
@@ -430,6 +430,13 @@ public class BillingUploadService {
                                 generatedCount += routes.size();
 
                                 activeGroupResultId = 0;
+                        }
+
+                        for (var entry : mainframeGroupsByFacility.entrySet()) {
+                                String mainframeRtrFilePath = rtrGenerationService.generateMainframeRtrFile(
+                                                entry.getValue(),
+                                                entry.getKey());
+                                generatedFiles.add(mainframeRtrFilePath);
                         }
                 } catch (RuntimeException unexpectedFailure) {
                         String failureSummary = "Unexpected upload processing error: "
