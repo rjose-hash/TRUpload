@@ -257,7 +257,7 @@ public class RemoteExecutionService {
                             & where.exe ftp.exe 2>$null
                         ) | Select-Object -First 1
 
-                        if ([string]::IsNullOrWhiteSpace($ftpExecutable)) {
+                        if ($null -eq $ftpExecutable -or $ftpExecutable.Trim().Length -eq 0) {
                             throw 'Windows FTP client (ftp.exe) was not found on the remote server PATH.'
                         }
 
