@@ -1,12 +1,13 @@
 async function request(path, options = {}) {
     const token = window.localStorage.getItem('trupload_token')
+    const { headers: customHeaders, ...restOptions } = options
     const response = await fetch(path, {
+        ...restOptions,
         headers: {
             'Content-Type': 'application/json',
             ...(token ? { Authorization: 'Bearer ' + token } : {}),
-            ...options.headers,
+            ...customHeaders,
         },
-        ...options,
     })
 
     const body = await response.json().catch(() => null)

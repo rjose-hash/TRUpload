@@ -33,7 +33,7 @@ public class WebConfig implements WebMvcConfigurer {
         registry.addMapping("/api/**")
                 .allowedOriginPatterns(allowedOrigins)
                 .allowedMethods("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
-                .allowedHeaders("Authorization", "Content-Type", "Accept", "Origin")
+                .allowedHeaders("Authorization", "Content-Type", "Accept", "Origin", "X-Upload-Operation-Id")
 
                 .maxAge(3600);
     }

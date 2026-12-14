@@ -237,6 +237,7 @@ public class RemoteExecutionService {
                     $file = Get-Item -LiteralPath $DestinationFilePath
                     $remoteDatasetName = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
                     $ftpScriptPath = Join-Path $env:TEMP ('trupload_mainframe_rtr_' + [Guid]::NewGuid().ToString('N') + '.txt')
+                    $ftpOutputPath = Join-Path $env:TEMP ('trupload_mainframe_ftp_out_' + [Guid]::NewGuid().ToString('N') + '.txt')
 
                     $ftpScriptLines = @(
                         ('open ' + $MainframeFtpHost),
@@ -244,6 +245,7 @@ public class RemoteExecutionService {
                         'binary',
                         ('quote site lrecl=' + $MainframeFtpLrecl + ' recfm=' + $MainframeFtpRecfm + ' blksize=' + $MainframeFtpBlockSize),
                         ("put " + $file.Name + " '" + $remoteDatasetName + "'"),
+                        ("dir '" + $remoteDatasetName + "'"),
                         'bye'
                     )
 
@@ -268,22 +270,30 @@ public class RemoteExecutionService {
                         }
 
                         Push-Location -LiteralPath $destinationDirectory
+                        $previousErrorActionPreference = $ErrorActionPreference
+                        $ErrorActionPreference = 'Continue'
                         try {
-                            $ftpOutput = @(& $ftpExecutable -i -s:$ftpScriptPath 2>&1)
+                            cmd /c ("`"`"" + $ftpExecutable + "`" -n -i -s:`"" + $ftpScriptPath + "`" > `"" + $ftpOutputPath + "`" 2>&1`"")
                             $ftpExitCode = $LASTEXITCODE
-                            $ftpOutputText = (($ftpOutput | ForEach-Object { $_.ToString() }) -join "`n")
+                            if (Test-Path -LiteralPath $ftpOutputPath -PathType Leaf) {
+                                $ftpOutputText = [System.IO.File]::ReadAllText($ftpOutputPath)
+                            } else {
+                                $ftpOutputText = ''
+                            }
                         } finally {
+                            $ErrorActionPreference = $previousErrorActionPreference
                             Pop-Location
                         }
 
-                        $transferSucceeded = $ftpOutputText -match '(?im)^226(?:\s|$)'
-                        $transferFailed = $ftpOutputText -match '(?i)(530\s|not connected|login failed|access denied|no such file|failed|refused)'
+                        $transferSucceeded = $ftpOutputText.Contains('Volume Unit') -and $ftpOutputText.Contains('Dsname') -and ($ftpOutputText -notmatch '(?i)No data sets found')
+                        $transferFailed = $ftpOutputText -match '(?i)(530\s|550\s|553\s|425\s|426\s|450\s|451\s|not connected|login failed|access denied|no such file|no data sets found|unknown host|connection closed|timed out|failed|refused)'
 
                         if ($ftpExitCode -ne 0 -or -not $transferSucceeded -or $transferFailed) {
-                            throw ('Mainframe FTP transfer failed. FTP output: ' + $ftpOutputText)
+                            throw ("Mainframe FTP transfer failed (exit=$ftpExitCode, ok=$transferSucceeded, fail=$transferFailed). FTP output: " + $ftpOutputText)
                         }
                     } finally {
                         Remove-Item -LiteralPath $ftpScriptPath -Force -ErrorAction SilentlyContinue
+                        Remove-Item -LiteralPath $ftpOutputPath -Force -ErrorAction SilentlyContinue
                     }
 
                     Write-Output ('__RTR_COPY_SOURCE__=' + $SourceFilePaths)
