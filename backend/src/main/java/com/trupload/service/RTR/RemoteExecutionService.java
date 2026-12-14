@@ -178,151 +178,160 @@ public class RemoteExecutionService {
                 exit 1
             }
             """;
-// copy/combine of rtr for mainframe.
-private static final String RTR_COPY_POWERSHELL_SCRIPT = """
-        $ErrorActionPreference = 'Stop'
+    // copy/combine of rtr for mainframe.
+    private static final String RTR_COPY_POWERSHELL_SCRIPT = """
+            $ErrorActionPreference = 'Stop'
 
-        $remoteScript = {
-            param(
-                    [string] $SourceFilePaths,
-                    [string] $DestinationFilePath,
-                    [string] $MainframeFtpHost,
-                    [string] $MainframeFtpUsername,
-                    [string] $MainframeFtpPassword,
-                    [int] $MainframeFtpLrecl,
-                    [string] $MainframeFtpRecfm,
-                    [int] $MainframeFtpBlockSize
-                )
+            $remoteScript = {
+                param(
+                        [string] $SourceFilePaths,
+                        [string] $DestinationFilePath,
+                        [string] $MainframeFtpHost,
+                        [string] $MainframeFtpUsername,
+                        [string] $MainframeFtpPassword,
+                        [int] $MainframeFtpLrecl,
+                        [string] $MainframeFtpRecfm,
+                        [int] $MainframeFtpBlockSize
+                    )
 
-                $ErrorActionPreference = 'Stop'
+                    $ErrorActionPreference = 'Stop'
 
-                $sourceList = @($SourceFilePaths -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
-                if ($sourceList.Count -eq 0) {
-                    throw 'No source RTR files were provided for Mainframe RTR generation.'
-                }
-
-                foreach ($sourceFilePath in $sourceList) {
-                    if (-not (Test-Path -LiteralPath $sourceFilePath -PathType Leaf)) {
-                        throw ('Original RTR file was not found: ' + $sourceFilePath)
+                    $sourceList = @($SourceFilePaths -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+                    if ($sourceList.Count -eq 0) {
+                        throw 'No source RTR files were provided for Mainframe RTR generation.'
                     }
-                }
 
-                $destinationDirectory = Split-Path -Parent $DestinationFilePath
-
-                if (-not (Test-Path -LiteralPath $destinationDirectory -PathType Container)) {
-                    New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
-                }
-
-                $outStream = [System.IO.File]::Open(
-                    $DestinationFilePath,
-                    [System.IO.FileMode]::Create,
-                    [System.IO.FileAccess]::Write,
-                    [System.IO.FileShare]::None
-                )
-                try {
                     foreach ($sourceFilePath in $sourceList) {
-                        $bytes = [System.IO.File]::ReadAllBytes($sourceFilePath)
-                        if ($bytes.Length -gt 0) {
-                            $outStream.Write($bytes, 0, $bytes.Length)
+                        if (-not (Test-Path -LiteralPath $sourceFilePath -PathType Leaf)) {
+                            throw ('Original RTR file was not found: ' + $sourceFilePath)
                         }
                     }
-                } finally {
-                    $outStream.Dispose()
+
+                    $destinationDirectory = Split-Path -Parent $DestinationFilePath
+
+                    if (-not (Test-Path -LiteralPath $destinationDirectory -PathType Container)) {
+                        New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
+                    }
+
+                    $outStream = [System.IO.File]::Open(
+                        $DestinationFilePath,
+                        [System.IO.FileMode]::Create,
+                        [System.IO.FileAccess]::Write,
+                        [System.IO.FileShare]::None
+                    )
+                    try {
+                        foreach ($sourceFilePath in $sourceList) {
+                            $bytes = [System.IO.File]::ReadAllBytes($sourceFilePath)
+                            if ($bytes.Length -gt 0) {
+                                $outStream.Write($bytes, 0, $bytes.Length)
+                            }
+                        }
+                    } finally {
+                        $outStream.Dispose()
+                    }
+
+                    if (-not (Test-Path -LiteralPath $DestinationFilePath -PathType Leaf)) {
+                        throw 'Additional RTR file was not created.'
+                    }
+
+                    $file = Get-Item -LiteralPath $DestinationFilePath
+                    $remoteDatasetName = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
+                    $ftpScriptPath = Join-Path $env:TEMP ('trupload_mainframe_rtr_' + [Guid]::NewGuid().ToString('N') + '.txt')
+
+                    $ftpScriptLines = @(
+                        ('open ' + $MainframeFtpHost),
+                        ('user ' + $MainframeFtpUsername + ' ' + $MainframeFtpPassword),
+                        'binary',
+                        ('quote site lrecl=' + $MainframeFtpLrecl + ' recfm=' + $MainframeFtpRecfm + ' blksize=' + $MainframeFtpBlockSize),
+                        ("put " + $file.Name + " '" + $remoteDatasetName + "'"),
+                        'bye'
+                    )
+
+                    try {
+                        [System.IO.File]::WriteAllLines(
+                            $ftpScriptPath,
+                            $ftpScriptLines,
+                            [System.Text.Encoding]::ASCII)
+
+                        $ftpExecutable = @(
+                            & where.exe ftp.exe 2>$null
+                        ) | Select-Object -First 1
+
+                        if ([string]::IsNullOrWhiteSpace($ftpExecutable)) {
+                            throw 'Windows FTP client (ftp.exe) was not found on the remote server PATH.'
+                        }
+
+                        $ftpExecutable = $ftpExecutable.Trim()
+
+                        if (-not (Test-Path -LiteralPath $ftpExecutable -PathType Leaf)) {
+                            throw ('FTP executable was found but does not exist: ' + $ftpExecutable)
+                        }
+
+                        Push-Location -LiteralPath $destinationDirectory
+                        try {
+                            $ftpOutput = @(& $ftpExecutable -i -s:$ftpScriptPath 2>&1)
+                            $ftpExitCode = $LASTEXITCODE
+                            $ftpOutputText = (($ftpOutput | ForEach-Object { $_.ToString() }) -join "`n")
+                        } finally {
+                            Pop-Location
+                        }
+
+                        $transferSucceeded = $ftpOutputText -match '(?im)^226(?:\s|$)'
+                        $transferFailed = $ftpOutputText -match '(?i)(530\s|not connected|login failed|access denied|no such file|failed|refused)'
+
+                        if ($ftpExitCode -ne 0 -or -not $transferSucceeded -or $transferFailed) {
+                            throw ('Mainframe FTP transfer failed. FTP output: ' + $ftpOutputText)
+                        }
+                    } finally {
+                        Remove-Item -LiteralPath $ftpScriptPath -Force -ErrorAction SilentlyContinue
+                    }
+
+                    Write-Output ('__RTR_COPY_SOURCE__=' + $SourceFilePaths)
+                    Write-Output ('__RTR_COPY_DESTINATION__=' + $DestinationFilePath)
+                    Write-Output ('__RTR_COPY_SIZE__=' + $file.Length)
+                    Write-Output ('__RTR_FTP_SUCCESS__=true')
+                    Write-Output ('__RTR_FTP_DATASET__=' + $remoteDatasetName)
                 }
 
-                if (-not (Test-Path -LiteralPath $DestinationFilePath -PathType Leaf)) {
-                    throw 'Additional RTR file was not created.'
+                $timeoutMilliseconds = [int]$env:RTR_CONNECTION_TIMEOUT_SECONDS * 1000
+
+                $sessionOption = New-PSSessionOption `
+                    -OpenTimeout $timeoutMilliseconds `
+                    -OperationTimeout $timeoutMilliseconds
+
+                $invokeParameters = @{
+                    ComputerName = $env:RTR_REMOTE_SERVER
+                    ScriptBlock = $remoteScript
+                    ArgumentList = @(
+                        $env:RTR_COPY_SOURCE_PATH,
+                        $env:RTR_COPY_DESTINATION_PATH,
+                        $env:RTR_MAINFRAME_FTP_HOST,
+                        $env:RTR_MAINFRAME_FTP_USERNAME,
+                        $env:RTR_MAINFRAME_FTP_PASSWORD,
+                        [int]$env:RTR_MAINFRAME_FTP_LRECL,
+                        $env:RTR_MAINFRAME_FTP_RECFM,
+                        [int]$env:RTR_MAINFRAME_FTP_BLOCK_SIZE
+                    )
+                    SessionOption = $sessionOption
+                    ErrorAction = 'Stop'
                 }
 
-                $file = Get-Item -LiteralPath $DestinationFilePath
-                $remoteDatasetName = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
-                $ftpScriptPath = Join-Path $env:TEMP ('trupload_mainframe_rtr_' + [Guid]::NewGuid().ToString('N') + '.txt')
+                if (-not [string]::IsNullOrWhiteSpace($env:RTR_REMOTE_USERNAME)) {
+                    $securePassword = ConvertTo-SecureString `
+                        $env:RTR_REMOTE_PASSWORD -AsPlainText -Force
 
-                $ftpScriptLines = @(
-                    ('open ' + $MainframeFtpHost),
-                    ('user ' + $MainframeFtpUsername + ' ' + $MainframeFtpPassword),
-                    'binary',
-                    ('quote site lrecl=' + $MainframeFtpLrecl + ' recfm=' + $MainframeFtpRecfm + ' blksize=' + $MainframeFtpBlockSize),
-                    ("put " + $file.Name + " '" + $remoteDatasetName + "'"),
-                    'bye'
-                )
+                    $invokeParameters.Credential = [System.Management.Automation.PSCredential]::new(
+                        $env:RTR_REMOTE_USERNAME,
+                        $securePassword)
+                }
 
                 try {
-                    [System.IO.File]::WriteAllLines(
-                        $ftpScriptPath,
-                        $ftpScriptLines,
-                        [System.Text.Encoding]::ASCII)
-
-                    $ftpExecutable = Join-Path $env:SystemRoot 'System32\ftp.exe'
-                    if (-not (Test-Path -LiteralPath $ftpExecutable -PathType Leaf)) {
-                        throw 'Windows FTP client was not found: ' + $ftpExecutable
-                    }
-
-                    Push-Location -LiteralPath $destinationDirectory
-                    try {
-                        $ftpOutput = @(& $ftpExecutable -i -s:$ftpScriptPath 2>&1)
-                        $ftpExitCode = $LASTEXITCODE
-                        $ftpOutputText = (($ftpOutput | ForEach-Object { $_.ToString() }) -join "`n")
-                    } finally {
-                        Pop-Location
-                    }
-
-                    $transferSucceeded = $ftpOutputText -match '(?im)^226(?:\s|$)'
-                    $transferFailed = $ftpOutputText -match '(?i)(530\s|not connected|login failed|access denied|no such file|failed|refused)'
-
-                    if ($ftpExitCode -ne 0 -or -not $transferSucceeded -or $transferFailed) {
-                        throw ('Mainframe FTP transfer failed. FTP output: ' + $ftpOutputText)
-                    }
-                } finally {
-                    Remove-Item -LiteralPath $ftpScriptPath -Force -ErrorAction SilentlyContinue
+                    Invoke-Command @invokeParameters
+                } catch {
+                    [Console]::Error.WriteLine($_.ToString())
+                    exit 1
                 }
-
-                Write-Output ('__RTR_COPY_SOURCE__=' + $SourceFilePaths)
-                Write-Output ('__RTR_COPY_DESTINATION__=' + $DestinationFilePath)
-                Write-Output ('__RTR_COPY_SIZE__=' + $file.Length)
-                Write-Output ('__RTR_FTP_SUCCESS__=true')
-                Write-Output ('__RTR_FTP_DATASET__=' + $remoteDatasetName)
-            }
-
-            $timeoutMilliseconds = [int]$env:RTR_CONNECTION_TIMEOUT_SECONDS * 1000
-
-            $sessionOption = New-PSSessionOption `
-                -OpenTimeout $timeoutMilliseconds `
-                -OperationTimeout $timeoutMilliseconds
-
-            $invokeParameters = @{
-                ComputerName = $env:RTR_REMOTE_SERVER
-                ScriptBlock = $remoteScript
-                ArgumentList = @(
-                    $env:RTR_COPY_SOURCE_PATH,
-                    $env:RTR_COPY_DESTINATION_PATH,
-                    $env:RTR_MAINFRAME_FTP_HOST,
-                    $env:RTR_MAINFRAME_FTP_USERNAME,
-                    $env:RTR_MAINFRAME_FTP_PASSWORD,
-                    [int]$env:RTR_MAINFRAME_FTP_LRECL,
-                    $env:RTR_MAINFRAME_FTP_RECFM,
-                    [int]$env:RTR_MAINFRAME_FTP_BLOCK_SIZE
-                )
-                SessionOption = $sessionOption
-                ErrorAction = 'Stop'
-            }
-
-            if (-not [string]::IsNullOrWhiteSpace($env:RTR_REMOTE_USERNAME)) {
-                $securePassword = ConvertTo-SecureString `
-                    $env:RTR_REMOTE_PASSWORD -AsPlainText -Force
-
-                $invokeParameters.Credential = [System.Management.Automation.PSCredential]::new(
-                    $env:RTR_REMOTE_USERNAME,
-                    $securePassword)
-            }
-
-            try {
-                Invoke-Command @invokeParameters
-            } catch {
-                [Console]::Error.WriteLine($_.ToString())
-                exit 1
-            }
-            """;
+                """;
 
     // ============================================================
     // NEW RTE POWERSHELL SCRIPT
@@ -978,7 +987,6 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
         }
     }
 
-
     public String generateRteFile(
             RteProperties properties,
             String routeGroupId,
@@ -1476,7 +1484,8 @@ private static final String RTR_COPY_POWERSHELL_SCRIPT = """
                 singleLine(properties.getMainframeFtpUsername()),
                 sourceFilePaths == null || sourceFilePaths.isEmpty()
                         ? "N/A"
-                        : sourceFilePaths.stream().map(this::singleLine).collect(java.util.stream.Collectors.joining(", ")),
+                        : sourceFilePaths.stream().map(this::singleLine)
+                                .collect(java.util.stream.Collectors.joining(", ")),
                 singleLine(destinationFilePath),
                 executionStartedAt == null ? "N/A" : formatTimestamp(executionStartedAt),
                 processExitCode,
