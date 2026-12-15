@@ -570,7 +570,21 @@ public class BillingUploadService {
                                         progress.completeMainframe(true);
                                 }
                                 for (MainframeSuccessContext context : transferContexts) {
-                                        completeMainframeUpload(context);
+                                        try {
+                                                completeMainframeUpload(context);
+                                        } catch (RuntimeException completionFailure) {
+                                                LOGGER.error(
+                                                                "Failed to complete DB updates after Mainframe transfer for group {} in {}.",
+                                                                context.routeGroupId(),
+                                                                context.databaseName(),
+                                                                completionFailure);
+                                                failedCount += recordMainframeTransferFailure(
+                                                                context,
+                                                                "Database update failed after Mainframe transfer: "
+                                                                                + safeFailureMessage(completionFailure),
+                                                                results);
+                                                continue;
+                                        }
                                         generatedCount += context.checks().size();
                                         updateMainframeResults(
                                                         results,
