@@ -580,8 +580,9 @@ public class BillingUploadService {
                                                                 completionFailure);
                                                 failedCount += recordMainframeTransferFailure(
                                                                 context,
-                                                                "Database update failed after Mainframe transfer: "
-                                                                                + safeFailureMessage(completionFailure),
+                                                                "Database update failed after Mainframe transfer. "
+                                                                                + "Contact support with upload reference "
+                                                                                + batchId + ".",
                                                                 results);
                                                 continue;
                                         }
