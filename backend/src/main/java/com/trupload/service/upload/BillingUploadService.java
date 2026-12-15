@@ -1206,22 +1206,22 @@ public class BillingUploadService {
                                 SET RouteGroupID = CONCAT(RTRIM(RouteGroupID), 'wave')
                                 WHERE RTRIM(RouteGroupID) = ?
                                   AND LOWER(RTRIM(RouteGroupID)) NOT LIKE '%%wave';
+                                """, context.databaseName());
+                sqlServerJdbcTemplate.update(routeActivitySql, context.routeGroupId());
 
-                                IF COL_LENGTH(N'[%s].[dbo].[RouteActivity]', N'GroupID') IS NOT NULL
-                                BEGIN
-                                    UPDATE [%s].[dbo].[RouteActivity]
-                                    SET GroupID = CONCAT(RTRIM(GroupID), 'wave')
-                                    WHERE RTRIM(GroupID) = ?
-                                      AND LOWER(RTRIM(GroupID)) NOT LIKE '%%wave';
-                                END
-                                """,
-                                context.databaseName(),
-                                context.databaseName(),
-                                context.databaseName());
-                sqlServerJdbcTemplate.update(
-                                routeActivitySql,
-                                context.routeGroupId(),
-                                context.routeGroupId());
+                Integer hasRouteActivityGroupId = sqlServerJdbcTemplate.queryForObject(
+                                "SELECT CASE WHEN COL_LENGTH(?, N'GroupID') IS NOT NULL THEN 1 ELSE 0 END",
+                                Integer.class,
+                                "[" + context.databaseName() + "].[dbo].[RouteActivity]");
+                if (Integer.valueOf(1).equals(hasRouteActivityGroupId)) {
+                        String routeActivityGroupIdSql = String.format("""
+                                        UPDATE [%s].[dbo].[RouteActivity]
+                                        SET GroupID = CONCAT(RTRIM(GroupID), 'wave')
+                                        WHERE RTRIM(GroupID) = ?
+                                          AND LOWER(RTRIM(GroupID)) NOT LIKE '%%wave';
+                                        """, context.databaseName());
+                        sqlServerJdbcTemplate.update(routeActivityGroupIdSql, context.routeGroupId());
+                }
 
                 String scheduledOrderSql = String.format("""
                                 UPDATE [%s].[dbo].[ScheduledOrder]
