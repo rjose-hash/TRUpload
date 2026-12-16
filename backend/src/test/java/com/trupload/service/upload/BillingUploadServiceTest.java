@@ -67,6 +67,10 @@ class BillingUploadServiceTest {
                                 contains("SELECT CASE WHEN EXISTS"), eq(Integer.class),
                                 any(), any(), any()))
                                 .thenReturn(0);
+                lenient().when(jdbcTemplate.update(
+                                contains("UPDATE [TRUpload].[dbo].[UploadBatch]"),
+                                any(), any(), any(), any(), any()))
+                                .thenReturn(1);
                 lenient().when(databaseInstanceService.findRoutes("CSTRAB"))
                                 .thenReturn(new DatabaseInstanceResponse(
                                                 "CSTRAB",
@@ -123,11 +127,82 @@ class BillingUploadServiceTest {
                 assertEquals("CSTRAB", response.get(0).databaseName());
                 assertEquals("0101T01", response.get(0).routeGroupId());
                 assertEquals(0, response.get(0).routeCount());
-                assertEquals(false, response.get(0).valid());
+                assertFalse(response.get(0).valid());
                 assertTrue(response.get(0).groupReasons().get(0)
                                 .contains("No eligible route records"));
                 verify(jdbcTemplate, org.mockito.Mockito.never()).update(
                                 anyString(), ArgumentMatchers.<Object[]>any());
+                verifyNoInteractions(rtrGenerationService, databaseInstanceService);
+        }
+
+        @Test
+        void preflightReportsShuttleCommentFailuresAsFailedChecks() {
+                doAnswer(invocation -> {
+                        String sql = invocation.getArgument(0);
+                        if (sql.contains("[TRUpload].[dbo].[Warehouses]")) {
+                                return List.of("WH");
+                        }
+                        return List.of(new BillingUploadService.RouteRecord(
+                                        "437500",
+                                        LocalDate.of(2025, 6, 12),
+                                        "SHUTTLE TO WRONG"));
+                }).when(jdbcTemplate).query(
+                                anyString(),
+                                ArgumentMatchers.<RowMapper<Object>>any(),
+                                ArgumentMatchers.<Object[]>any());
+                when(jdbcTemplate.queryForObject(
+                                contains("SELECT COUNT(*)"),
+                                eq(Integer.class),
+                                any(), any(), any(), any(), any()))
+                                .thenReturn(0);
+
+                var response = service.preflight(request("CSTRAB", "0610T14S"));
+
+                assertFalse(response.get(0).valid());
+                var shuttleCheck = response.get(0).routeValidations().get(0).checks().stream()
+                                .filter(check -> check.name().equals("Shuttle route CommentField"))
+                                .findFirst()
+                                .orElseThrow();
+                assertFalse(shuttleCheck.passed());
+                assertTrue(shuttleCheck.message().contains("SHUTTLE TO WH"));
+        }
+
+        @Test
+        void persistsFailedPreflightBatchAndGroupRecordsWithoutGeneratingFiles() {
+                doReturn(List.of()).when(jdbcTemplate).query(
+                                anyString(),
+                                ArgumentMatchers.<RowMapper<BillingUploadService.RouteRecord>>any(),
+                                ArgumentMatchers.<Object[]>any());
+                when(jdbcTemplate.update(
+                                contains("INSERT INTO [TRUpload].[dbo].[UploadBatch]"),
+                                any(), any(), any(), any(), any()))
+                                .thenReturn(1);
+                when(jdbcTemplate.queryForObject(
+                                contains("OUTPUT INSERTED.UploadGroupResultId"),
+                                eq(Long.class),
+                                any(), any(), any(), any(), any(), any(), any()))
+                                .thenReturn(902L);
+
+                var response = service.preflight(
+                                request("CSTRAB", "0101T01"),
+                                "user@example.com",
+                                "USER");
+
+                assertEquals(false, response.get(0).valid());
+                verify(jdbcTemplate).update(
+                                contains("INSERT INTO [TRUpload].[dbo].[UploadBatch]"),
+                                any(), eq("user@example.com"), eq("USER"), eq(1), eq(1));
+                verify(jdbcTemplate).queryForObject(
+                                contains("INSERT INTO [TRUpload].[dbo].[UploadGroupResult]"),
+                                eq(Long.class), any(), eq("CSTRAB"), eq("0101T01"),
+                                eq("FAILED"), eq(0), eq(0),
+                                contains("No eligible route records"));
+                verify(jdbcTemplate).update(
+                                contains("INSERT INTO [TRUpload].[dbo].[UploadFailedBilling]"),
+                                eq(902L), eq("CSTRAB"), ArgumentMatchers.isNull(), eq("0101T01"),
+                                ArgumentMatchers.isNull(), contains("No eligible route records"),
+                                eq("user@example.com"), ArgumentMatchers.isNull(),
+                                eq(false), eq(false), eq(false), eq(false));
                 verifyNoInteractions(rtrGenerationService, databaseInstanceService);
         }
 
@@ -262,6 +337,7 @@ class BillingUploadServiceTest {
         @Test
         void rejectsEntireGroupWhenOneRouteFailsValidation() {
                 LocalDate dispatchDate = LocalDate.of(2024, 1, 1);
+                UUID operationId = UUID.randomUUID();
 
                 // Route 1 is invalid: 0 is not a valid weekday digit.
                 // Route 2 is valid: 1 represents Monday.
@@ -287,7 +363,8 @@ class BillingUploadServiceTest {
                 var response = service.upload(
                                 request("CSTRAB", "0101T01"),
                                 "admin@example.com",
-                                "ADMIN");
+                                "ADMIN",
+                                operationId);
 
                 // Both routes must fail because the group is rejected as a whole.
                 assertEquals(0, response.generatedCount());
@@ -301,6 +378,9 @@ class BillingUploadServiceTest {
                 assertEquals("FAILED", response.results().get(1).status());
                 assertTrue(response.results().get(1).reasons().stream()
                                 .anyMatch(reason -> reason.contains("Group rejected")));
+                var progress = service.getUploadProgress(operationId, "admin@example.com");
+                assertEquals("SKIPPED", progress.rtr().status());
+                assertEquals("SKIPPED", progress.mainframe().status());
 
                 // No successful billing transaction should be attempted.
                 verifyNoInteractions(rtrGenerationService);
@@ -318,6 +398,44 @@ class BillingUploadServiceTest {
                 verify(jdbcTemplate).update(
                                 contains("UPDATE [TRUpload].[dbo].[UploadBatch]"),
                                 eq("FAILED"), eq(0), eq(2), eq(0), any());
+        }
+
+        @Test
+        void marksMainframeProgressSuccessfulOnlyAfterBatchFinalization() {
+                UUID operationId = UUID.randomUUID();
+                String[] mainframeStatusDuringBatchUpdate = new String[1];
+                when(jdbcTemplate.queryForObject(
+                                contains("OUTPUT INSERTED.UploadGroupResultId"),
+                                eq(Long.class), any(), any(), any()))
+                                .thenReturn(805L);
+                when(jdbcTemplate.queryForObject(
+                                contains("SELECT COUNT(*)"),
+                                eq(Integer.class), any(), any(), any(), any(), any()))
+                                .thenReturn(0);
+                doReturn(List.of(new BillingUploadService.RouteRecord(
+                                "212346", LocalDate.of(2024, 1, 2))))
+                                .when(jdbcTemplate).query(anyString(),
+                                                ArgumentMatchers.<RowMapper<BillingUploadService.RouteRecord>>any(),
+                                                ArgumentMatchers.<Object[]>any());
+                when(rtrGenerationService.generate("CSTRAB", "0102T01", "admin@example.com"))
+                                .thenReturn("D:\\RTE\\0102T01.rtr");
+                lenient().doAnswer(invocation -> {
+                        mainframeStatusDuringBatchUpdate[0] = service.getUploadProgress(
+                                        operationId, "admin@example.com").mainframe().status();
+                        return 1;
+                }).when(jdbcTemplate).update(
+                                contains("UPDATE [TRUpload].[dbo].[UploadBatch]"),
+                                any(), any(), any(), any(), any());
+
+                service.upload(
+                                request("CSTRAB", "0102T01"),
+                                "admin@example.com",
+                                "ADMIN",
+                                operationId);
+
+                assertEquals("IN_PROGRESS", mainframeStatusDuringBatchUpdate[0]);
+                assertEquals("SUCCESS",
+                                service.getUploadProgress(operationId, "admin@example.com").mainframe().status());
         }
 
         @Test

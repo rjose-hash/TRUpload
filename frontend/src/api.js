@@ -52,10 +52,10 @@ export function getUploadProgress(operationId) {
     return request(`/api/uploads/${encodeURIComponent(operationId)}/progress`)
 }
 
-export function preflightBillingGroup(selection) {
+export function preflightBillingGroups(selections) {
     return request('/api/uploads/preflight', {
         method: 'POST',
-        body: JSON.stringify({ selections: [selection] }),
+        body: JSON.stringify({ selections }),
     })
 }
 

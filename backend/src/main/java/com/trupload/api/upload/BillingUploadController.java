@@ -58,8 +58,12 @@ public class BillingUploadController {
             @RequestBody UploadRequest request,
             Authentication authentication) {
         requireAuthenticated(authentication);
-        validateUserSelections(request, authentication.getName(), isAdmin(authentication));
-        return billingUploadService.preflight(request);
+        boolean admin = isAdmin(authentication);
+        validateUserSelections(request, authentication.getName(), admin);
+        return billingUploadService.preflight(
+                request,
+                authentication.getName(),
+                admin ? "ADMIN" : "USER");
     }
 
     private void requireAuthenticated(Authentication authentication) {

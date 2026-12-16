@@ -47,9 +47,8 @@ public class RtRGenerationService {
                 && isBlank(properties.getRemotePassword())) {
             throw new IllegalStateException("RTR WinRM credentials are incomplete.");
         }
-        if (properties.getExecutionTimeoutSeconds() <= 0
-                || properties.getConnectionTimeoutSeconds() <= 0) {
-            throw new IllegalStateException("RTR execution timeouts must be greater than zero.");
+        if (properties.getConnectionTimeoutSeconds() <= 0) {
+            throw new IllegalStateException("RTR connection timeout must be greater than zero.");
         }
         if (isBlank(properties.getLogDirectory())) {
             throw new IllegalStateException("RTR log directory is not configured.");

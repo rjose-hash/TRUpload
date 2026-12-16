@@ -16,6 +16,7 @@
         "@popperjs/core": "^2.11.8",
         "@vitejs/plugin-react": "latest",
         "bootstrap": "^5.3.8",
+        "jspdf": "^4.2.1",
         "react": "latest",
         "react-dom": "latest",
         "react-router-dom": "latest",

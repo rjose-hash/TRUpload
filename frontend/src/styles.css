@@ -1375,9 +1375,11 @@ body { margin: 0; min-width: 320px; }
 .upload-live-progress { width: min(100%, 560px); padding: 1.75rem; border-radius: 14px; }
 .upload-live-progress h2 { margin-bottom: 1.25rem; }
 .upload-progress-meter { display: flex; align-items: center; gap: .75rem; }
-.upload-progress-meter-track { flex: 1; height: .55rem; overflow: hidden; border-radius: 999px; background: #e6edf5; }
+.upload-progress-meter-track { position: relative; flex: 1; height: .55rem; overflow: hidden; border-radius: 999px; background: #e6edf5; }
 .upload-progress-meter-track span { display: block; height: 100%; border-radius: inherit; background: #2176ed; transition: width 240ms ease; }
+.upload-progress-meter-track.is-active::after { position: absolute; top: 0; left: -30%; width: 30%; height: 100%; border-radius: inherit; background: rgba(255,255,255,.55); content: ''; animation: upload-progress-sweep 1.4s ease-in-out infinite; }
 .upload-progress-meter strong { min-width: 2.5rem; color: #536f90; font-size: .78rem; text-align: right; }
+@keyframes upload-progress-sweep { to { transform: translateX(440%); } }
 .upload-progress-steps { display: grid; gap: .65rem; margin: 1.25rem 0 0; padding: 0; list-style: none; }
 .upload-progress-step { display: flex; align-items: center; gap: .8rem; min-height: 3.8rem; padding: .65rem .8rem; border: 1px solid #e4eaf2; border-radius: 9px; background: #fff; }
 .upload-progress-step-icon { display: grid; width: 2rem; height: 2rem; flex: 0 0 2rem; place-items: center; border-radius: 50%; color: #8a9bb0; background: #edf1f6; }
@@ -1397,6 +1399,7 @@ body { margin: 0; min-width: 320px; }
 .upload-progress-outcome .action-modal-footer { margin-top: 1rem; }
 @media (prefers-reduced-motion: reduce) {
     .upload-progress-meter-track span { transition: none; }
+    .upload-progress-meter-track.is-active::after { animation-duration: 3s; }
     .upload-progress-step .fa-spin { animation: none; }
 }
 .upload-success-backdrop { z-index: 45; background: rgba(15,39,71,.42); }
@@ -1504,6 +1507,8 @@ body { margin: 0; min-width: 320px; }
 .validation-route-detail li.failed svg { color: #b54141; }
 .validation-preview-footer { margin-top: 1rem; padding-top: .75rem; border-top: 1px solid #e5ecef; }
 .validation-preview-footer button:disabled { opacity: .5; cursor: not-allowed; }
+.validation-pdf-status { margin: .5rem 0 0; color: #168a68; font-size: .75rem; }
+.validation-pdf-error { margin: .5rem 0 0; color: #a63e3e; font-size: .75rem; }
 @keyframes validation-modal-in { from { opacity: 0; transform: translateY(10px) scale(.99); } to { opacity: 1; transform: translateY(0) scale(1); } }
 @keyframes validation-row-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 @media (max-width: 576px) {

@@ -20,6 +20,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.trupload.service.upload.BillingUploadService;
 import com.trupload.api.access.AccountAccessService;
+import com.trupload.api.upload.UploadPreflightResponse;
 
 class BillingUploadControllerTest {
 
@@ -60,6 +61,21 @@ class BillingUploadControllerTest {
 
         assertEquals(expected, controller.upload(request, null, authentication));
         verify(service).upload(request, "user@example.com", "USER", null);
+    }
+
+    @Test
+    void passesAuthenticatedIdentityAndRoleToPreflightService() {
+        Authentication authentication = authenticated("user@example.com", "ROLE_USER");
+        UploadRequest request = new UploadRequest(List.of(new UploadSelection("CSTRAB", "0101T01")));
+        List<UploadPreflightResponse> expected = List.of(new UploadPreflightResponse(
+                "CSTRAB", "0101T01", 0, false, false,
+                List.of("No eligible route records were found for this billing group."),
+                List.of(), List.of()));
+        when(accessService.hasGroupAccess("user@example.com", "CSTRAB", "0101T01")).thenReturn(true);
+        when(service.preflight(request, "user@example.com", "USER")).thenReturn(expected);
+
+        assertEquals(expected, controller.preflight(request, authentication));
+        verify(service).preflight(request, "user@example.com", "USER");
     }
 
     @Test

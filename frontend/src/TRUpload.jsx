@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faCheck, faChevronDown, faChevronLeft, faChevronRight, faCircleUser, faCloudArrowUp, faCloud, faFile, faFolder, faHouse, faSearch, faSpinner, faTableList, faTriangleExclamation, faXmark, faUndo } from '@fortawesome/free-solid-svg-icons'
 import { useNavigate } from 'react-router-dom'
-import { getDatabaseRoutes, getFailedUploads, getMyWarehouses, getSuccessfulUploads, getUploadProgress, getWarehouses, preflightBillingGroup, uploadBillingGroups } from './api.js'
+import { getDatabaseRoutes, getFailedUploads, getMyWarehouses, getSuccessfulUploads, getUploadProgress, getWarehouses, preflightBillingGroups, uploadBillingGroups } from './api.js'
+import { downloadUploadValidationPdf } from './uploadValidationPdf.js'
 
 function formatDispatchDates(routes) {
     return [...new Set(routes
@@ -35,13 +36,31 @@ function getUploadProgressPercent(progress) {
 
 function getUploadStageMessage(stage) {
     if (!stage) return 'Waiting'
-    if (stage.status === 'IN_PROGRESS') return `In progress (${stage.completed}/${stage.total} groups)`
+    if (stage.status === 'IN_PROGRESS') return `Processing group ${Math.min(stage.completed + 1, stage.total)} of ${stage.total}`
     if (stage.status === 'SUCCESS') return `Complete (${stage.completed}/${stage.total} groups)`
     if (stage.status === 'FAILED') return 'Failed'
     if (stage.status === 'PARTIAL') return `Partially complete (${stage.completed}/${stage.total} groups)`
     if (stage.status === 'SKIPPED') return 'Not required'
     if (stage.status === 'UNKNOWN') return 'Status unavailable'
     return 'Waiting'
+}
+
+function formatElapsedTime(seconds) {
+    const minutes = Math.floor(seconds / 60)
+    const remainingSeconds = seconds % 60
+    return `${minutes}:${String(remainingSeconds).padStart(2, '0')}`
+}
+
+function getUploadActivityMessage(progress, elapsedSeconds) {
+    const activeStage = ['rtr', 'rte', 'mainframe']
+        .find((stage) => progress?.[stage]?.status === 'IN_PROGRESS')
+    const stageMessages = {
+        rtr: 'RTR generation is running on the remote server.',
+        rte: 'RTE conversion is running on the remote server.',
+        mainframe: 'The Mainframe file is being assembled and transferred.',
+    }
+    const currentActivity = stageMessages[activeStage] || 'Finishing database updates and upload records.'
+    return `${currentActivity} Elapsed: ${formatElapsedTime(elapsedSeconds)}. The upload is still running.`
 }
 
 
@@ -67,9 +86,13 @@ function TRUpload({ username, role, onLogout }) {
     const [uploadProgressComplete, setUploadProgressComplete] = useState(false)
     const [uploadProgressError, setUploadProgressError] = useState('')
     const [uploadProgressNotice, setUploadProgressNotice] = useState('')
+    const [uploadStartedAt, setUploadStartedAt] = useState(null)
+    const [uploadElapsedSeconds, setUploadElapsedSeconds] = useState(0)
     const [isValidationPreviewOpen, setIsValidationPreviewOpen] = useState(false)
     const [isPreflighting, setIsPreflighting] = useState(false)
     const [validationProgress, setValidationProgress] = useState([])
+    const [validationPdfDownloaded, setValidationPdfDownloaded] = useState(false)
+    const [validationPdfError, setValidationPdfError] = useState('')
     const [uploadResult, setUploadResult] = useState(null)
     const [isShuttleWarningOpen, setIsShuttleWarningOpen] = useState(false)
     const [isFailedView, setIsFailedView] = useState(false)
@@ -93,8 +116,11 @@ function TRUpload({ username, role, onLogout }) {
         { key: 'mainframe', label: 'Mainframe file transfer' },
     ]
     const uploadPercent = getUploadProgressPercent(uploadProgress)
+    const uploadIsRunning = isUploadProgressOpen && !uploadProgressComplete
     const uploadFailedCount = uploadResult?.failedCount ?? 0
     const uploadHasFailures = Boolean(uploadProgressError) || uploadFailedCount > 0
+    const hasValidationFailures = validationProgress.some((item) => item.status === 'FAILED')
+    const hasValidationRequestErrors = validationProgress.some((item) => item.status === 'ERROR')
 
     useEffect(() => {
         let isCurrentRequest = true
@@ -149,6 +175,17 @@ function TRUpload({ username, role, onLogout }) {
         loadSelectedDatabase()
         return () => { isCurrentRequest = false }
     }, [selectedDatabase, loadAttempt])
+
+    useEffect(() => {
+        if (!uploadIsRunning || uploadStartedAt === null) return undefined
+
+        const updateElapsedTime = () => {
+            setUploadElapsedSeconds(Math.floor((Date.now() - uploadStartedAt) / 1000))
+        }
+        updateElapsedTime()
+        const intervalId = window.setInterval(updateElapsedTime, 1000)
+        return () => window.clearInterval(intervalId)
+    }, [uploadIsRunning, uploadStartedAt])
 
     const databaseOptions = [...new Set(databaseInstances.map((warehouse) => warehouse.database).filter(Boolean))].sort()
     const normalizedSearch = search.trim().toLowerCase()
@@ -213,58 +250,86 @@ function TRUpload({ username, role, onLogout }) {
         setIsShuttleWarningOpen(false)
         setIsValidationPreviewOpen(true)
         setIsPreflighting(true)
+        setValidationPdfDownloaded(false)
+        setValidationPdfError('')
 
         const groupsToCheck = selectedGroups.map((group) => ({
             id: group.id,
             databaseName: group.databaseName,
             routeGroupId: group.groupId,
-            status: 'WAITING',
+            status: 'RUNNING',
             response: null,
             error: '',
         }))
         setValidationProgress(groupsToCheck)
 
-        for (let index = 0; index < groupsToCheck.length; index += 1) {
-            const group = groupsToCheck[index]
-            setValidationProgress((current) => current.map((item, itemIndex) =>
-                itemIndex === index ? { ...item, status: 'RUNNING' } : item))
-            try {
-                const results = await preflightBillingGroup({
-                    databaseName: group.databaseName,
-                    routeGroupId: group.routeGroupId,
-                })
-                const response = Array.isArray(results) ? results[0] : null
-                if (!response) throw new Error('No validation result was returned for this billing group.')
-                setValidationProgress((current) => current.map((item, itemIndex) =>
-                    itemIndex === index
-                        ? { ...item, status: response.valid ? 'READY' : 'FAILED', response }
-                        : item))
-            } catch (preflightError) {
-                setValidationProgress((current) => current.map((item, itemIndex) =>
-                    itemIndex === index
-                        ? { ...item, status: 'ERROR', error: preflightError.message || 'Validation request failed.' }
-                        : item))
-            }
-        }
+        try {
+            const responses = await preflightBillingGroups(groupsToCheck.map((group) => ({
+                databaseName: group.databaseName,
+                routeGroupId: group.routeGroupId,
+            })))
+            const checkedGroups = groupsToCheck.map((group) => {
+                const response = (responses ?? []).find((item) =>
+                    item.databaseName === group.databaseName
+                    && item.routeGroupId === group.routeGroupId)
+                return response
+                    ? { ...group, status: response.valid ? 'READY' : 'FAILED', response }
+                    : { ...group, status: 'ERROR', error: 'No validation result was returned for this billing group.' }
+            })
+            setValidationProgress(checkedGroups)
 
-        setIsPreflighting(false)
+            const failedGroups = checkedGroups
+                .filter((group) => group.status === 'FAILED')
+                .map((group) => group.response)
+            if (failedGroups.length) {
+                try {
+                    await downloadUploadValidationPdf(failedGroups)
+                    setValidationPdfDownloaded(true)
+                } catch {
+                    setValidationPdfError('The validation report could not be downloaded automatically. Use the download button to try again.')
+                }
+            }
+        } catch (preflightError) {
+            setValidationProgress(groupsToCheck.map((group) => ({
+                ...group,
+                status: 'ERROR',
+                error: preflightError.message || 'Validation request failed.',
+            })))
+        } finally {
+            setIsPreflighting(false)
+        }
     }
 
     async function confirmPreflightUpload() {
-        const hasValidationFailures = validationProgress.some((item) => item.status === 'FAILED')
-        setIsValidationPreviewOpen(false)
-
-        if (hasValidationFailures) {
-            await runUpload()
+        if (isPreflighting || !validationProgress.length
+            || validationProgress.some((item) => item.status !== 'READY')) {
             return
         }
-
+        setIsValidationPreviewOpen(false)
         await runUpload()
     }
 
+    async function downloadValidationReport() {
+        const failedGroups = validationProgress
+            .filter((group) => group.status === 'FAILED' && group.response)
+            .map((group) => group.response)
+        if (!failedGroups.length) return
+
+        try {
+            await downloadUploadValidationPdf(failedGroups)
+            setValidationPdfDownloaded(true)
+            setValidationPdfError('')
+        } catch {
+            setValidationPdfError('The validation report could not be downloaded. Please try again.')
+        }
+    }
+
     async function runUpload() {
+        const startedAt = Date.now()
         setIsShuttleWarningOpen(false)
         setIsUploadProgressOpen(true)
+        setUploadStartedAt(startedAt)
+        setUploadElapsedSeconds(0)
         setUploadProgress({
             complete: false,
             rtr: { status: 'IN_PROGRESS', completed: 0, total: selectedGroups.length },
@@ -547,15 +612,23 @@ function TRUpload({ username, role, onLogout }) {
                 <section className="upload-progress-modal validation-preview-modal">
                     <div className="validation-preview-heading">
                         <div>
-                            <p>{isPreflighting ? 'READ-ONLY CHECK' : 'READY FOR REVIEW'}</p>
-                            <h2 id="validation-preview-title">{isPreflighting ? 'Validating selected billings' : 'Review before upload'}</h2>
+                            <p>{isPreflighting ? 'VALIDATION CHECK' : hasValidationFailures ? 'UPLOAD BLOCKED' : 'READY FOR REVIEW'}</p>
+                            <h2 id="validation-preview-title">{isPreflighting ? 'Validating selected billings' : hasValidationFailures ? 'Validation failed' : hasValidationRequestErrors ? 'Validation unavailable' : 'Review before upload'}</h2>
                         </div>
                         {isPreflighting && <FontAwesomeIcon className="validation-spinner" icon={faSpinner} spin />}
                     </div>
                     <p className="validation-preview-caption">
                         {isPreflighting
-                            ? 'Checking route weekday, dispatch date, and duplicate status for each group.'
-                            : 'These checks did not write upload history. Upload will repeat them before processing.'}
+                            ? 'Checking every selected group before any files can be generated.'
+                            : hasValidationFailures
+                                ? validationPdfDownloaded
+                                    ? 'No files were generated. The failed validation attempt was recorded, and the PDF report was downloaded.'
+                                    : validationPdfError
+                                        ? 'No files were generated. The failed validation attempt was recorded, but the PDF could not be downloaded automatically.'
+                                        : 'No files were generated. The failed validation attempt was recorded.'
+                                : hasValidationRequestErrors
+                                    ? 'Validation could not be completed. File generation is blocked until validation succeeds.'
+                                    : 'All selected groups passed preflight. You can now generate the files.'}
                     </p>
                     <div className="validation-group-list">
                         {validationProgress.map((item) => <article className={`validation-group-row validation-${item.status.toLowerCase()}`} key={item.id}>
@@ -576,11 +649,17 @@ function TRUpload({ username, role, onLogout }) {
                             </div>)}
                         </article>)}
                     </div>
+                    {validationPdfError && <p className="validation-pdf-error" role="alert">{validationPdfError}</p>}
+                    {hasValidationFailures && validationPdfDownloaded && <p className="validation-pdf-status" role="status">Validation PDF downloaded.</p>}
                     <div className="action-modal-footer validation-preview-footer">
                         <button className="modal-secondary-button" type="button" disabled={isPreflighting} onClick={() => setIsValidationPreviewOpen(false)}>Cancel</button>
-                        <button className="modal-primary-button" type="button" disabled={isPreflighting || validationProgress.some((item) => item.status === 'ERROR')} onClick={confirmPreflightUpload}>
-                            {isPreflighting ? 'Validating...' : validationProgress.some((item) => item.status === 'FAILED') ? 'Continue with validation result' : 'Generate files'}
-                        </button>
+                        {hasValidationFailures
+                            ? <button className="modal-primary-button" type="button" onClick={downloadValidationReport}>Download validation PDF</button>
+                            : hasValidationRequestErrors
+                                ? <button className="modal-primary-button" type="button" disabled={isPreflighting} onClick={startValidationPreview}>Retry validation</button>
+                                : <button className="modal-primary-button" type="button" disabled={isPreflighting || !validationProgress.length} onClick={confirmPreflightUpload}>
+                                    {isPreflighting ? 'Validating...' : 'Generate files'}
+                                </button>}
                     </div>
                 </section>
             </div>}
@@ -597,16 +676,19 @@ function TRUpload({ username, role, onLogout }) {
                     </h2>
                     <div className="upload-progress-meter">
                         <div
-                            className="upload-progress-meter-track"
+                            className={`upload-progress-meter-track${uploadIsRunning ? ' is-active' : ''}`}
                             role="progressbar"
                             aria-label="Billing upload progress"
                             aria-valuemin="0"
                             aria-valuemax="100"
-                            aria-valuenow={uploadPercent}
+                            aria-valuenow={uploadIsRunning && uploadPercent === 0 ? undefined : uploadPercent}
+                            aria-valuetext={uploadIsRunning
+                                ? `${uploadPercent}% of known stages complete; ${formatElapsedTime(uploadElapsedSeconds)} elapsed`
+                                : `${uploadPercent}%`}
                         >
                             <span style={{ width: `${uploadPercent}%` }} />
                         </div>
-                        <strong>{uploadPercent}%</strong>
+                        <strong>{uploadIsRunning && uploadPercent === 0 ? 'Working' : `${uploadPercent}%`}</strong>
                     </div>
                     <ol className="upload-progress-steps" aria-live="polite">
                         {uploadStages.map(({ key, label }) => {
@@ -627,7 +709,7 @@ function TRUpload({ username, role, onLogout }) {
                         })}
                     </ol>
                     {!uploadProgressComplete && <p className="upload-progress-message" role="status">
-                        {uploadProgressNotice || 'Please keep this window open while your files are processed.'}
+                        {uploadProgressNotice || getUploadActivityMessage(uploadProgress, uploadElapsedSeconds)}
                     </p>}
                     {uploadProgressComplete && <div className="upload-progress-outcome" role="status">
                         <p>

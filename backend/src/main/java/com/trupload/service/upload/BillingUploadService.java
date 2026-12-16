@@ -17,6 +17,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.stereotype.Service;
 import org.slf4j.Logger;
@@ -178,6 +179,7 @@ public class BillingUploadService {
                 int generatedCount = 0;
                 int failedCount = 0;
                 int warningCount = 0;
+                int completedMainframeEnvironments = 0;
                 long activeGroupResultId = 0;
 
                 try {
@@ -230,7 +232,7 @@ public class BillingUploadService {
                                                         "FAILED", List.of(reason), shuttle));
 
                                         failedCount++;
-                                        markGroupGenerationFailure(progress, rteGenerationService != null);
+                                        markGroupGenerationSkipped(progress, rteGenerationService != null);
                                         activeGroupResultId = 0;
                                         continue;
                                 }
@@ -264,7 +266,7 @@ public class BillingUploadService {
 
                                         failedCount++;
 
-                                        markGroupGenerationFailure(progress, rteGenerationService != null);
+                                        markGroupGenerationSkipped(progress, rteGenerationService != null);
                                         databaseInstanceService.invalidateRouteCache(databaseName);
                                         activeGroupResultId = 0;
                                         continue;
@@ -329,7 +331,7 @@ public class BillingUploadService {
                                         }
 
                                         failedCount += groupFailedCount;
-                                        markGroupGenerationFailure(progress, rteGenerationService != null);
+                                        markGroupGenerationSkipped(progress, rteGenerationService != null);
 
                                         sqlServerJdbcTemplate.update("""
                                                         UPDATE [TRUpload].[dbo].[UploadGroupResult]
@@ -358,7 +360,7 @@ public class BillingUploadService {
                                         LOGGER.error(
                                                         "RTR generation failed for upload {} (database {}, group {}).",
                                                         batchId, databaseName, routeGroupId, generationFailure);
-                                        markGroupGenerationFailure(progress, rteGenerationService != null);
+                                        markRtrGenerationFailure(progress, rteGenerationService != null);
                                         failedCount += recordGenerationFailure(
                                                         databaseName, routeGroupId, uploadedBy, groupResultId,
                                                         shuttle, routes.size(), checks, results,
@@ -431,7 +433,7 @@ public class BillingUploadService {
                                         LOGGER.error(
                                                         "Mainframe file preparation failed for upload {} (database {}, group {}).",
                                                         batchId, databaseName, routeGroupId, mainframeFailure);
-                                        markGroupRteFailure(progress, rteGenerationService != null);
+                                        markGroupRteSkipped(progress, rteGenerationService != null);
 
                                         failedCount += recordGenerationFailure(
                                                         databaseName, routeGroupId, uploadedBy, groupResultId,
@@ -566,9 +568,6 @@ public class BillingUploadService {
                                 }
 
                                 generatedFiles.add(mainframeRtrFilePath);
-                                if (progress != null) {
-                                        progress.completeMainframe(true);
-                                }
                                 for (MainframeSuccessContext context : transferContexts) {
                                         completeMainframeUpload(context);
                                         generatedCount += context.checks().size();
@@ -579,6 +578,7 @@ public class BillingUploadService {
                                                         null,
                                                         true);
                                 }
+                                completedMainframeEnvironments++;
                         }
                 } catch (RuntimeException unexpectedFailure) {
                         if (progress != null) {
@@ -631,22 +631,41 @@ public class BillingUploadService {
                         batchStatus = "FAILED";
                 }
 
-                sqlServerJdbcTemplate.update("""
-                                UPDATE [TRUpload].[dbo].[UploadBatch]
-                                SET Status = ?,
-                                    CompletedAt = SYSUTCDATETIME(),
-                                    UploadedCount = ?,
-                                    FailedCount = ?,
-                                    WarningCount = ?
-                                WHERE UploadBatchId = ?
-                                """,
-                                batchStatus,
-                                generatedCount,
-                                failedCount,
-                                warningCount,
-                                batchId);
+                try {
+                        int updatedBatches = sqlServerJdbcTemplate.update("""
+                                        UPDATE [TRUpload].[dbo].[UploadBatch]
+                                        SET Status = ?,
+                                            CompletedAt = SYSUTCDATETIME(),
+                                            UploadedCount = ?,
+                                            FailedCount = ?,
+                                            WarningCount = ?
+                                        WHERE UploadBatchId = ?
+                                        """,
+                                        batchStatus,
+                                        generatedCount,
+                                        failedCount,
+                                        warningCount,
+                                        batchId);
+                        if (updatedBatches != 1) {
+                                throw new IllegalStateException(
+                                                "Expected to finalize one UploadBatch record, but updated "
+                                                                + updatedBatches + ".");
+                        }
+                } catch (RuntimeException batchFinalizationFailure) {
+                        if (progress != null) {
+                                progress.finishWithFailure();
+                        }
+                        LOGGER.error(
+                                        "Could not finalize upload batch {} after file processing.",
+                                        batchId,
+                                        batchFinalizationFailure);
+                        throw batchFinalizationFailure;
+                }
 
                 if (progress != null) {
+                        for (int i = 0; i < completedMainframeEnvironments; i++) {
+                                progress.completeMainframe(true);
+                        }
                         progress.finish();
                 }
 
@@ -672,18 +691,27 @@ public class BillingUploadService {
                 uploadProgress.entrySet().removeIf(entry -> entry.getValue().updatedBefore(expiredBefore));
         }
 
-        private void markGroupGenerationFailure(UploadProgressState progress, boolean rteEnabled) {
+        private void markGroupGenerationSkipped(UploadProgressState progress, boolean rteEnabled) {
                 if (progress != null) {
-                        progress.completeRtr(false);
+                        progress.skipRtr();
                         if (rteEnabled) {
-                                progress.completeRte(false);
+                                progress.skipRte();
                         }
                 }
         }
 
-        private void markGroupRteFailure(UploadProgressState progress, boolean rteEnabled) {
+        private void markRtrGenerationFailure(UploadProgressState progress, boolean rteEnabled) {
+                if (progress != null) {
+                        progress.completeRtr(false);
+                        if (rteEnabled) {
+                                progress.skipRte();
+                        }
+                }
+        }
+
+        private void markGroupRteSkipped(UploadProgressState progress, boolean rteEnabled) {
                 if (progress != null && rteEnabled) {
-                        progress.completeRte(false);
+                        progress.skipRte();
                 }
         }
 
@@ -693,8 +721,10 @@ public class BillingUploadService {
                 private final boolean rteEnabled;
                 private int rtrCompleted;
                 private int rtrFailed;
+                private int rtrSkipped;
                 private int rteCompleted;
                 private int rteFailed;
+                private int rteSkipped;
                 private int mainframeTotal;
                 private int mainframeCompleted;
                 private int mainframeFailed;
@@ -715,6 +745,17 @@ public class BillingUploadService {
 
                 private synchronized void startRte() {
                         rteStarted = true;
+                        updatedAt = Instant.now();
+                }
+
+                private synchronized void skipRtr() {
+                        rtrSkipped++;
+                        updatedAt = Instant.now();
+                }
+
+                private synchronized void skipRte() {
+                        rteStarted = true;
+                        rteSkipped++;
                         updatedAt = Instant.now();
                 }
 
@@ -758,10 +799,10 @@ public class BillingUploadService {
                 }
 
                 private synchronized void finishWithFailure() {
-                        rtrFailed += Math.max(0, groupTotal - rtrCompleted - rtrFailed);
+                        rtrFailed += Math.max(0, groupTotal - rtrCompleted - rtrFailed - rtrSkipped);
                         if (rteEnabled) {
                                 rteStarted = true;
-                                rteFailed += Math.max(0, groupTotal - rteCompleted - rteFailed);
+                                rteFailed += Math.max(0, groupTotal - rteCompleted - rteFailed - rteSkipped);
                         }
                         if (mainframeStarted) {
                                 mainframeFailed += Math.max(
@@ -781,39 +822,59 @@ public class BillingUploadService {
 
                 private synchronized UploadProgressResponse snapshot() {
                         UploadProgressResponse.Stage rte = rteEnabled
-                                        ? stage(rteStarted, rteCompleted, rteFailed, groupTotal)
+                                        ? stage(rteStarted, rteCompleted, rteFailed, rteSkipped, groupTotal)
                                         : new UploadProgressResponse.Stage("SKIPPED", 0, 0);
                         return new UploadProgressResponse(
                                         complete,
-                                        stage(rtrStarted, rtrCompleted, rtrFailed, groupTotal),
+                                        stage(rtrStarted, rtrCompleted, rtrFailed, rtrSkipped, groupTotal),
                                         rte,
                                         stage(mainframeStarted, mainframeCompleted,
-                                                        mainframeFailed, mainframeTotal));
+                                                        mainframeFailed, 0, mainframeTotal));
                 }
 
                 private UploadProgressResponse.Stage stage(
                                 boolean started,
                                 int completed,
                                 int failed,
+                                int skipped,
                                 int total) {
                         String status;
+                        int processed = completed + failed + skipped;
                         if (total == 0) {
                                 status = started ? "SKIPPED" : "PENDING";
-                        } else if (completed + failed < total) {
+                        } else if (processed < total) {
                                 status = started ? "IN_PROGRESS" : "PENDING";
+                        } else if (failed == 0 && completed == 0) {
+                                status = "SKIPPED";
                         } else if (failed == 0) {
                                 status = "SUCCESS";
-                        } else if (completed == 0) {
+                        } else if (completed == 0 && skipped == 0) {
                                 status = "FAILED";
                         } else {
                                 status = "PARTIAL";
                         }
                         return new UploadProgressResponse.Stage(
-                                        status, completed + failed, total);
+                                        status, processed, total);
                 }
         }
 
         public List<UploadPreflightResponse> preflight(UploadRequest request) {
+                return evaluatePreflight(request);
+        }
+
+        @Transactional(transactionManager = "sqlServerTransactionManager", rollbackFor = Exception.class)
+        public List<UploadPreflightResponse> preflight(
+                        UploadRequest request,
+                        String uploadedBy,
+                        String userRole) {
+                List<UploadPreflightResponse> previews = evaluatePreflight(request);
+                if (previews.stream().anyMatch(preview -> !preview.valid())) {
+                        persistFailedPreflightBatch(previews, uploadedBy, userRole);
+                }
+                return previews;
+        }
+
+        private List<UploadPreflightResponse> evaluatePreflight(UploadRequest request) {
                 if (request == null || request.selections() == null || request.selections().isEmpty()) {
                         throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                                         "Select at least one billing group to validate.");
@@ -881,6 +942,138 @@ public class BillingUploadService {
                 return List.copyOf(previews);
         }
 
+        private void persistFailedPreflightBatch(
+                        List<UploadPreflightResponse> previews,
+                        String uploadedBy,
+                        String userRole) {
+                UUID batchId = UUID.randomUUID();
+                int failedCount = previews.stream()
+                                .filter(preview -> !preview.valid())
+                                .mapToInt(preview -> Math.max(1, preview.routes().size()))
+                                .sum();
+
+                int insertedBatch = sqlServerJdbcTemplate.update("""
+                                INSERT INTO [TRUpload].[dbo].[UploadBatch]
+                                    (UploadBatchId, UploadedBy, UserRole, Status, RequestedCount,
+                                     CompletedAt, UploadedCount, FailedCount, WarningCount)
+                                VALUES (?, ?, ?, 'FAILED', ?, SYSUTCDATETIME(), 0, ?, 0)
+                                """,
+                                batchId, uploadedBy, userRole, previews.size(), failedCount);
+                if (insertedBatch != 1) {
+                        throw new IllegalStateException(
+                                        "Could not record the failed validation batch.");
+                }
+
+                for (UploadPreflightResponse preview : previews) {
+                        boolean failed = !preview.valid();
+                        int groupFailedCount = failed
+                                        ? preview.routes().isEmpty() ? 0 : preview.routes().size()
+                                        : 0;
+                        String status = failed ? "FAILED" : "SKIPPED";
+                        String summary = failed
+                                        ? String.join(" ", preview.groupReasons())
+                                        : "Skipped because another selected group failed preflight; no files were generated.";
+                        if (summary.isBlank()) {
+                                summary = "One or more routes failed preflight validation.";
+                        }
+
+                        Long groupResultId = sqlServerJdbcTemplate.queryForObject("""
+                                        INSERT INTO [TRUpload].[dbo].[UploadGroupResult]
+                                            (UploadBatchId, DatabaseName, RouteGroupId, Status,
+                                             CompletedAt, RouteCount, UploadedRouteCount,
+                                             FailedRouteCount, SummaryMessage)
+                                        OUTPUT INSERTED.UploadGroupResultId
+                                        VALUES (?, ?, ?, ?, SYSUTCDATETIME(), ?, 0, ?, ?)
+                                        """,
+                                        Long.class,
+                                        batchId,
+                                        preview.databaseName(),
+                                        preview.routeGroupId(),
+                                        status,
+                                        preview.routeCount(),
+                                        groupFailedCount,
+                                        summary);
+                        if (groupResultId == null) {
+                                throw new IllegalStateException(
+                                                "Could not record a route-group validation result.");
+                        }
+
+                        if (failed) {
+                                persistPreflightGroupFailures(preview, groupResultId, uploadedBy);
+                        }
+                }
+        }
+
+        private void persistPreflightGroupFailures(
+                        UploadPreflightResponse preview,
+                        long groupResultId,
+                        String uploadedBy) {
+                if (preview.routes().isEmpty()) {
+                        String reason = preview.groupReasons().isEmpty()
+                                        ? "Billing group failed preflight validation."
+                                        : String.join("; ", preview.groupReasons());
+                        boolean duplicate = reason.contains("already been uploaded");
+                        saveFailure(
+                                        preview.databaseName(),
+                                        preview.routeGroupId(),
+                                        null,
+                                        null,
+                                        reason,
+                                        uploadedBy,
+                                        groupResultId,
+                                        null,
+                                        duplicate,
+                                        false,
+                                        false,
+                                        preview.shuttle());
+                        return;
+                }
+
+                for (UploadRecordResult route : preview.routes()) {
+                        UploadPreflightResponse.RouteValidation validation = preview.routeValidations().stream()
+                                        .filter(item -> java.util.Objects.equals(item.routeId(), route.routeId())
+                                                        && java.util.Objects.equals(
+                                                                        item.dispatchDate(), route.dispatchDate()))
+                                        .findFirst()
+                                        .orElse(null);
+                        List<String> reasons = route.reasons().isEmpty()
+                                        ? preview.groupReasons()
+                                        : route.reasons();
+                        String reason = reasons.isEmpty()
+                                        ? "Billing group failed preflight validation."
+                                        : String.join("; ", reasons);
+                        boolean weekdayValid = validation == null
+                                        || validation.checks().stream()
+                                                        .filter(check -> check.name().toLowerCase(Locale.ROOT)
+                                                                        .contains("weekday"))
+                                                        .allMatch(UploadPreflightResponse.Check::passed);
+                        boolean duplicate = validation != null
+                                        && validation.checks().stream()
+                                                        .anyMatch(check -> check.name().equals(
+                                                                        "No existing route duplicate")
+                                                                        && !check.passed());
+                        boolean pastDate = route.dispatchDate() != null
+                                        && route.dispatchDate().isBefore(LocalDate.now());
+                        boolean dateGapWarning = isDateGapWarning(
+                                        new RouteRecord(route.routeId(), route.dispatchDate()),
+                                        preview.routeGroupId());
+
+                        saveFailure(
+                                        preview.databaseName(),
+                                        preview.routeGroupId(),
+                                        route.routeId(),
+                                        route.dispatchDate(),
+                                        reason,
+                                        uploadedBy,
+                                        groupResultId,
+                                        weekdayValid,
+                                        duplicate,
+                                        pastDate,
+                                        dateGapWarning,
+                                        preview.shuttle());
+                }
+        }
+
         private UploadPreflightResponse.RouteValidation routeValidation(
                         String routeGroupId,
                         RouteCheck check) {
@@ -900,8 +1093,7 @@ public class BillingUploadService {
                                 && ChronoUnit.DAYS.between(groupDate, route.dispatchDate()) <= 3;
                 boolean noDuplicate = !check.duplicate();
 
-                return new UploadPreflightResponse.RouteValidation(
-                                route.routeId(), route.dispatchDate(), List.of(
+                List<UploadPreflightResponse.Check> validationChecks = new ArrayList<>(List.of(
                                                 new UploadPreflightResponse.Check("Route ID weekday digit",
                                                                 weekdayDigitValid,
                                                                 weekdayDigitValid ? "Route ID begins with 1-7."
@@ -932,6 +1124,19 @@ public class BillingUploadService {
                                                                 noDuplicate,
                                                                 noDuplicate ? "Route/date has not been uploaded already."
                                                                                 : "This RouteId, RouteGroupId, and dispatch date already exist.")));
+
+                if (routeGroupId.toUpperCase(Locale.ROOT).endsWith("S")) {
+                        String shuttleCommentFailure = check.shuttleCommentFailure();
+                        validationChecks.add(new UploadPreflightResponse.Check(
+                                        "Shuttle route CommentField",
+                                        shuttleCommentFailure == null,
+                                        shuttleCommentFailure == null
+                                                        ? "CommentField matches the configured warehouse code."
+                                                        : shuttleCommentFailure));
+                }
+
+                return new UploadPreflightResponse.RouteValidation(
+                                route.routeId(), route.dispatchDate(), List.copyOf(validationChecks));
         }
 
         private List<RouteCheck> validateRoutes(
@@ -940,7 +1145,11 @@ public class BillingUploadService {
                         List<RouteRecord> routes) {
                 List<RouteCheck> checks = new ArrayList<>();
                 for (RouteRecord route : routes) {
-                        List<String> reasons = new ArrayList<>(validateRoute(databaseName, route, routeGroupId));
+                        List<String> reasons = new ArrayList<>(validateRoute(route, routeGroupId));
+                        String shuttleCommentFailure = validateShuttleComment(databaseName, route, routeGroupId);
+                        if (shuttleCommentFailure != null) {
+                                reasons.add(shuttleCommentFailure);
+                        }
                         boolean duplicate = route.dispatchDate() != null
                                         && route.routeId() != null
                                         && existsInUploadedTable(new BillingDuplicateKey(
@@ -950,7 +1159,7 @@ public class BillingUploadService {
                                 reasons.add("This RouteId, RouteGroupId, and dispatch date have already been uploaded.");
                         }
                         checks.add(new RouteCheck(route, List.copyOf(reasons), duplicate,
-                                        isDateGapWarning(route, routeGroupId)));
+                                        isDateGapWarning(route, routeGroupId), shuttleCommentFailure));
                 }
                 return checks;
         }
@@ -1055,30 +1264,34 @@ public class BillingUploadService {
                 }, routeGroupId);
         }
 
-        private List<String> validateRoute(String databaseName, RouteRecord route, String routeGroupId) {
-                List<String> reasons = new ArrayList<>(
-                                routeValidator.validate(route.routeId(), route.dispatchDate(), routeGroupId));
+        private List<String> validateRoute(RouteRecord route, String routeGroupId) {
+                return routeValidator.validate(route.routeId(), route.dispatchDate(), routeGroupId);
+        }
 
-                if (routeGroupId != null
-                                && routeGroupId.toUpperCase(Locale.ROOT).endsWith("S")) {
-                        List<String> codes = sqlServerJdbcTemplate.query("""
-                                        SELECT LTRIM(RTRIM(UploadCode)) AS UploadCode
-                                        FROM [TRUpload].[dbo].[Warehouses]
-                                        WHERE LTRIM(RTRIM([database])) = ?
-                                          AND NULLIF(LTRIM(RTRIM(UploadCode)), '') IS NOT NULL
-                                        """, (rs, rowNum) -> rs.getString("UploadCode"), databaseName);
-                        String expectedComment = codes.isEmpty() ? null : "SHUTTLE TO " + codes.get(0);
-                        String actualComment = route.comment() == null ? "" : route.comment().trim();
-                        if (expectedComment == null || !expectedComment.equals(actualComment)) {
-                                reasons.add("CommentField for a shuttle route must be exactly: "
-                                                + (expectedComment == null
-                                                                ? "SHUTTLE TO <warehouse code>"
-                                                                : expectedComment)
-                                                + ".");
-                        }
+        private String validateShuttleComment(
+                        String databaseName,
+                        RouteRecord route,
+                        String routeGroupId) {
+                if (routeGroupId == null || !routeGroupId.toUpperCase(Locale.ROOT).endsWith("S")) {
+                        return null;
                 }
 
-                return List.copyOf(reasons);
+                List<String> codes = sqlServerJdbcTemplate.query("""
+                                SELECT LTRIM(RTRIM(UploadCode)) AS UploadCode
+                                FROM [TRUpload].[dbo].[Warehouses]
+                                WHERE LTRIM(RTRIM([database])) = ?
+                                  AND NULLIF(LTRIM(RTRIM(UploadCode)), '') IS NOT NULL
+                                """, (rs, rowNum) -> rs.getString("UploadCode"), databaseName);
+                String expectedComment = codes.isEmpty() ? null : "SHUTTLE TO " + codes.get(0);
+                String actualComment = route.comment() == null ? "" : route.comment().trim();
+                if (expectedComment == null || !expectedComment.equals(actualComment)) {
+                        return "CommentField for a shuttle route must be exactly: "
+                                        + (expectedComment == null
+                                                        ? "SHUTTLE TO <warehouse code>"
+                                                        : expectedComment)
+                                        + ".";
+                }
+                return null;
         }
 
         private LocalDate nearestGroupDate(String routeGroupId, LocalDate dispatchDate) {
@@ -1447,7 +1660,8 @@ public class BillingUploadService {
                         RouteRecord route,
                         List<String> reasons,
                         boolean duplicate,
-                        boolean dateGapWarning) {
+                        boolean dateGapWarning,
+                        String shuttleCommentFailure) {
         }
 
         private record MainframeSuccessContext(

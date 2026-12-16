@@ -21,6 +21,8 @@ The backend uses SQL Server for authentication, warehouse access, upload, and au
 
 After a billing group passes validation, the backend invokes `ie.exe` on the configured RTR server through Windows PowerShell Remoting (WinRM). It creates `<routeGroupId>.rtr` in the remote output directory. Successful attempts are recorded in `UploadBatch` and `UploadGroupResult` with `RTR_GENERATED` status; `UploadedBilling` is not written and source routes are not marked as uploaded during this phase.
 
+When billing groups are selected for upload, the frontend submits all selected groups together for preflight validation before enabling file generation. If any group fails, generation is blocked for the entire selection. The frontend displays the failed checks and automatically downloads a PDF report. The backend records the failed preflight attempt in `UploadBatch`, creates an `UploadGroupResult` for each selected group, and writes the actual validation failures to `UploadFailedBilling`; groups that passed but were blocked by another group are marked `SKIPPED`.
+
 Configure these environment variables on the backend host:
 
 - `RTR_REMOTE_SERVER` (defaults to `optmsctxman01qv`)
