@@ -25,13 +25,18 @@ final class BillingRouteValidator {
 
         if (dispatchDate == null) {
             reasons.add("DispatchDateTime is missing, so its date and weekday cannot be validated.");
-        } else if (hasValidWeekdayDigit) {
-            int routeWeekday = routeId.charAt(0) - '0';
-            int dispatchWeekday = dispatchDate.getDayOfWeek().getValue();
-            if (routeWeekday != dispatchWeekday) {
-                reasons.add("RouteId weekday does not match DispatchDateTime ("
-                        + weekdayName(routeWeekday) + " expected, "
-                        + weekdayName(dispatchWeekday) + " found).");
+        } else {
+            if (dispatchDate.isBefore(LocalDate.now())) {
+                reasons.add("Dispatch date is in the past and cannot be uploaded.");
+            }
+            if (hasValidWeekdayDigit) {
+                int routeWeekday = routeId.charAt(0) - '0';
+                int dispatchWeekday = dispatchDate.getDayOfWeek().getValue();
+                if (routeWeekday != dispatchWeekday) {
+                    reasons.add("RouteId weekday does not match DispatchDateTime ("
+                            + weekdayName(routeWeekday) + " expected, "
+                            + weekdayName(dispatchWeekday) + " found).");
+                }
             }
         }
 
