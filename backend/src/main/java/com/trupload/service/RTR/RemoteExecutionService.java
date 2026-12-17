@@ -242,7 +242,7 @@ public class RemoteExecutionService {
                     $ftpScriptLines = @(
                         ('open ' + $MainframeFtpHost),
                         ('user ' + $MainframeFtpUsername + ' ' + $MainframeFtpPassword),
-                        'binary',
+                        'ascii',
                         ('quote site lrecl=' + $MainframeFtpLrecl + ' recfm=' + $MainframeFtpRecfm + ' blksize=' + $MainframeFtpBlockSize),
                         ("put " + $file.Name + " '" + $remoteDatasetName + "'"),
                         ("dir '" + $remoteDatasetName + "'"),
